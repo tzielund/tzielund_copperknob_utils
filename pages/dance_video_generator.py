@@ -5,7 +5,7 @@ video synced to the audio. Later additions: pull labels from a Copperknob stepsh
 auto-generate wall/restart banners from beat-curation data (like spotify_count_it_out.py).
 
 Prereqs:
-    poetry add moviepy
+    uv add moviepy
     brew install ffmpeg
 """
 

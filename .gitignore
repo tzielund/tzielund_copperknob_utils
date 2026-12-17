@@ -22,6 +22,7 @@ tush_push_songs.txt
 tzielund_*/
 
 # Generated / cached output
+.venv/
 __pycache__/
 *.py[cod]
 spotify_cache/

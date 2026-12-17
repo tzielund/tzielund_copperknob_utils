@@ -5,7 +5,7 @@ concatenation of those slices, with an optional short crossfade at each splice
 so the join doesn't click.
 
 Prereqs:
-    poetry add librosa moviepy
+    uv add librosa moviepy
     brew install ffmpeg
 """
 

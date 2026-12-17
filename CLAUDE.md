@@ -9,9 +9,12 @@ Personal line-dance tooling: a multi-page Streamlit app (Spotify, Google Sheets,
 ## Commands
 
 ```powershell
-poetry install
-poetry run streamlit run copperknob_hack.py   # run from the repo root
+uv sync                                   # create .venv from uv.lock
+uv run streamlit run copperknob_hack.py   # run from the repo root
+uv add <pkg>                              # add a dependency (updates pyproject.toml + uv.lock)
 ```
+
+- The project is virtual: `pyproject.toml` has no build system, so uv installs only the dependencies. Python is pinned to 3.14 in `.python-version`.
 
 - Run from the repo root. Every module uses cwd-relative paths for caches, credentials and output dirs.
 - `.streamlit/config.toml` turns on HTTPS with `cert.pem`/`key.pem` in the repo root (gitignored). The Spotify OAuth page redirects to `https://127.0.0.1:8501/spotify_oauth`, so those files need to exist for the app to serve over HTTPS.

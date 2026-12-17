@@ -1,7 +1,7 @@
 """Detect beats in an audio file with librosa and visualize them on the waveform.
 
 Prereqs:
-    poetry add librosa
+    uv add librosa
     brew install ffmpeg   # needed for MP3/M4A/etc. decoding
 """
 
