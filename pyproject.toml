@@ -4,9 +4,9 @@ version = "0.1.0"
 description = ""
 authors = [{ name = "TomZielundTR", email = "tom.zielund@thomsonreuters.com" }]
 readme = "README.md"
-requires-python = ">=3.9,!=3.9.7"
+requires-python = ">=3.11"
 dependencies = [
-    "streamlit>=1.41.1,<2",
+    "streamlit>=1.68,<2",
     "bs4>=0.0.2,<0.0.3",
     "gspread>=6.1.4,<7",
     "oauthlib>=3.2.2,<4",

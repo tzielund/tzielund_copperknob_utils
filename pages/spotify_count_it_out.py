@@ -50,8 +50,6 @@ if not song_spotify_url:
     streamlit.write(f"Search Spotify for [{song}]({spotify_search_url})")
     refresh_button = streamlit.button("Refresh")
     if refresh_button:
-        if "experimental_rerun" in streamlit.__dict__:  # for Streamlit >= 1.0
-            streamlit.experimental_rerun()
         streamlit.rerun()
     streamlit.stop()
 

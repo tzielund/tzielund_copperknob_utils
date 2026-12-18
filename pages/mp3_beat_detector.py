@@ -122,7 +122,7 @@ wave = alt.Chart(waveform_df).mark_line(strokeWidth=0.5, color="steelblue").enco
 beat_rules = alt.Chart(beats_df).mark_rule(color="red", strokeWidth=1, opacity=0.6).encode(
     x="time:Q",
 )
-st.altair_chart((wave + beat_rules).properties(height=300), use_container_width=True)
+st.altair_chart((wave + beat_rules).properties(height=300), width="stretch")
 
 st.subheader("Beat list")
 df = pd.DataFrame({
