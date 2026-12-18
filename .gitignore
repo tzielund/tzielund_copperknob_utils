@@ -37,6 +37,7 @@ video_output/
 extracted_audio/
 medley_output/
 beat_tapper_html/
+music_catalog/
 *_cache.json
 
 # Editor / OS
