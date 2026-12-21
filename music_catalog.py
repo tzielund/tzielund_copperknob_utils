@@ -12,6 +12,8 @@ Each record holds:
     duration_s, bitrate_kbps, sample_rate   MP3 stream info
     bpm, beat_count, first_beat_s,
     tempo_variation, beats                  librosa beat tracking
+    (tempo_drift, tempo_min_bpm and tempo_max_bpm are derived from `beats`
+    on load; see add_derived)
     key, key_confidence                     chroma + Krumhansl-Schmuckler profiles
     rms_db, peak_db, dynamic_range_db       loudness
     error                                   set when tags or analysis failed
@@ -54,7 +56,8 @@ ANALYSIS_SR = 22050
 CSV_COLUMNS = [
     "artist", "title", "album", "albumartist", "year", "genre",
     "tracknumber", "discnumber", "composer",
-    "duration_s", "bpm", "bpm_tag", "tempo_variation", "beat_count", "first_beat_s",
+    "duration_s", "bpm", "bpm_tag", "tempo_drift", "tempo_min_bpm", "tempo_max_bpm",
+    "tempo_variation", "beat_count", "first_beat_s",
     "key", "key_confidence", "rms_db", "peak_db", "dynamic_range_db",
     "bitrate_kbps", "sample_rate", "analyzed", "error", "path",
 ]
@@ -117,10 +120,43 @@ def load_all_records() -> list[dict]:
     if RECORDS_DIR.exists():
         for rp in RECORDS_DIR.glob("*.json"):
             try:
-                records.append(json.loads(rp.read_text(encoding="utf-8")))
+                records.append(add_derived(json.loads(rp.read_text(encoding="utf-8"))))
             except (OSError, json.JSONDecodeError):
                 pass
     return records
+
+
+# ─── derived fields ─────────────────────────────────────────────────────────
+# Computed from stored data on load rather than saved, so changing them never
+# needs a re-scan.
+
+DRIFT_WINDOW_BEATS = 32
+
+
+def tempo_drift(beats: list[float]) -> tuple[float, float, float] | None:
+    """How much the tempo actually moves over the song.
+
+    Takes the median beat spacing over a rolling 32-beat window (immune to the
+    beat-to-beat jitter that dominates `tempo_variation`), then compares the
+    5th and 95th percentile of those local tempos. Returns (drift, min_bpm,
+    max_bpm) where drift = max/min - 1, e.g. 0.03 for a steady song and 0.15
+    for one that speeds up 15%. None if the song has too few beats.
+    """
+    import numpy as np
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    ibi = np.diff(np.asarray(beats, dtype=float))
+    if len(ibi) < 2 * DRIFT_WINDOW_BEATS or (ibi <= 0).any():
+        return None
+    local_bpm = 60.0 / np.median(sliding_window_view(ibi, DRIFT_WINDOW_BEATS), axis=1)
+    lo, hi = np.percentile(local_bpm, [5, 95])
+    return round(float(hi / lo - 1), 4), round(float(lo), 1), round(float(hi), 1)
+
+
+def add_derived(record: dict) -> dict:
+    drift = tempo_drift(record["beats"]) if record.get("beats") else None
+    record["tempo_drift"], record["tempo_min_bpm"], record["tempo_max_bpm"] = drift or (None, None, None)
+    return record
 
 
 # ─── tags ───────────────────────────────────────────────────────────────────
@@ -181,8 +217,9 @@ def analyze_audio(audio_path: Path) -> dict:
     out["beats"]        = [round(float(b), 4) for b in beats]
     if len(beats) > 2:
         ibi = np.diff(beats)
-        # Coefficient of variation of the beat spacing: ~0.0x for a steady
-        # tempo, higher for tempo changes, rubato or a lost beat tracker.
+        # Coefficient of variation of the beat spacing. Mostly measures
+        # beat-to-beat jitter (frame quantization makes fast songs look
+        # jittery); use tempo_drift for real tempo changes.
         out["tempo_variation"] = round(float(ibi.std() / ibi.mean()), 4)
     else:
         out["tempo_variation"] = None

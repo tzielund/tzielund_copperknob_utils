@@ -21,6 +21,7 @@ st.set_page_config(page_title="Music Catalog", layout="wide")
 st.title("Music Catalog")
 
 LOG_PATH = mc.CATALOG_DIR / "scan.log"
+DRIFT_SLIDER_MAX = 25  # percent; the right end of the drift slider means "no upper limit"
 STALE_AFTER_S = 180  # a "running" status this old means the scanner died
 
 
@@ -87,7 +88,8 @@ def load_catalog() -> pd.DataFrame:
     records = mc.load_all_records()
     df = pd.DataFrame(records, columns=[*mc.CSV_COLUMNS, "beats"])
     df = df[[Path(p).exists() for p in df["path"]]] if len(df) else df
-    for col in ["duration_s", "bpm", "tempo_variation", "beat_count", "first_beat_s",
+    for col in ["duration_s", "bpm", "tempo_drift", "tempo_min_bpm", "tempo_max_bpm",
+                "tempo_variation", "beat_count", "first_beat_s",
                 "key_confidence", "rms_db", "peak_db", "dynamic_range_db", "bitrate_kbps"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
@@ -118,9 +120,16 @@ with st.sidebar:
     bpm_range = st.slider("BPM", 40, 220, (40, 220))
     half_double = st.checkbox("Also match half / double time", True,
                               help="Beat trackers often report half or double the felt tempo.")
+    drift_range = st.slider(
+        "Tempo drift (%)", 0, DRIFT_SLIDER_MAX, (0, DRIFT_SLIDER_MAX),
+        help="How far the tempo moves between the slowest and fastest stretches of the song "
+             "(32-beat windows). A typical song is ~3%; over 10% has real tempo changes, a "
+             "free-time intro or distinct sections. Drag the left end up to find variable-tempo "
+             "songs, or the right end down to keep only steady ones. "
+             f"{DRIFT_SLIDER_MAX}% at the right end means no upper limit.")
     max_var = st.slider("Max tempo variation", 0.0, 0.3, 0.3, 0.01,
-                        help="Spread of the beat spacing. Under ~0.04 is a steady tempo; "
-                             "higher means tempo changes or a beat tracker that lost the beat.")
+                        help="Beat-to-beat jitter in the beat spacing. It is high for fast songs "
+                             "even at a steady tempo, so prefer Tempo drift for finding tempo changes.")
     show = st.radio("Show", ["All", "Analyzed only", "Not analyzed", "Errors"], horizontal=True)
 
 view = df
@@ -140,6 +149,12 @@ if bpm_range != (40, 220):
     if half_double:
         in_range |= (view["bpm"] * 2).between(lo, hi) | (view["bpm"] / 2).between(lo, hi)
     view = view[in_range]
+if drift_range != (0, DRIFT_SLIDER_MAX):
+    drift_pct = view["tempo_drift"] * 100
+    keep = drift_pct >= drift_range[0]
+    if drift_range[1] < DRIFT_SLIDER_MAX:
+        keep &= drift_pct <= drift_range[1]
+    view = view[keep]
 if max_var < 0.3:
     view = view[view["tempo_variation"] <= max_var]
 if show == "Analyzed only":
@@ -161,6 +176,11 @@ event = st.dataframe(
         "duration_s": st.column_config.NumberColumn("Length (s)", format="%.0f"),
         "bpm": st.column_config.NumberColumn("BPM", format="%.1f"),
         "bpm_tag": "BPM (tag)",
+        "tempo_drift": st.column_config.NumberColumn(
+            "Tempo drift", format="percent",
+            help="Spread between the slowest and fastest 32-beat stretches."),
+        "tempo_min_bpm": st.column_config.NumberColumn("Slowest BPM", format="%.0f"),
+        "tempo_max_bpm": st.column_config.NumberColumn("Fastest BPM", format="%.0f"),
         "tempo_variation": st.column_config.NumberColumn("Tempo var.", format="%.3f"),
         "first_beat_s": st.column_config.NumberColumn("First beat (s)", format="%.2f"),
         "key_confidence": st.column_config.NumberColumn("Key conf.", format="%.2f"),
