@@ -38,6 +38,7 @@ extracted_audio/
 medley_output/
 beat_tapper_html/
 music_catalog/
+tempo_ramp_output/
 *_cache.json
 
 # Editor / OS
