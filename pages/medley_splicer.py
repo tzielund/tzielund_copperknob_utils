@@ -28,6 +28,8 @@ import numpy as np
 import soundfile as sf
 import streamlit as st
 
+import music_catalog as mc
+
 MEDLEY_OUTPUT_DIR = "medley_output/"
 TARGET_SR = 44100
 TRANSITION_STYLES = ["Linear", "Equal-power", "S-curve", "Hard cut", "Long fade with silence"]
@@ -303,6 +305,19 @@ def mix_clicks(slice_y, beat_times, slice_start_t, sr, click_volume):
 SEGMENT_KEY_BASES = ("medley_path", "start_unit", "start_beat", "start_time", "duration")
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _catalog_songs():
+    return mc.song_choices()
+
+
+def _use_catalog_song(i):
+    """Copy the song picked in segment i's catalog search into its path, then clear the search."""
+    label = st.session_state.get(f"catalog_pick_{i}")
+    if label:
+        st.session_state[f"medley_path_{i}"] = _catalog_songs().get(label, "")
+    st.session_state[f"catalog_pick_{i}"] = None
+
+
 def _swap_segments(i, j):
     """Swap all per-segment session_state values between indices i and j."""
     for base in SEGMENT_KEY_BASES:
@@ -342,6 +357,18 @@ for i in range(int(n_segments)):
     if path_key not in st.session_state:
         st.session_state[path_key] = ""
 
+    catalog_songs = _catalog_songs()
+    if catalog_songs:
+        st.selectbox(
+            "Search the music catalog",
+            list(catalog_songs),
+            index=None,
+            placeholder="Search the music catalog by artist or title…",
+            key=f"catalog_pick_{i}",
+            on_change=_use_catalog_song,
+            args=(i,),
+            label_visibility="collapsed",
+        )
     path_col, pick_col = st.columns([5, 1])
     if pick_col.button("Pick…", key=f"pick_{i}"):
         picked = pick_audio_file()
@@ -351,7 +378,7 @@ for i in range(int(n_segments)):
     path = path_col.text_input("Audio path", key=path_key)
 
     if not path:
-        st.info("Pick a file to enable this segment.")
+        st.info("Search the catalog or enter a path to enable this segment.")
         continue
     if not os.path.exists(path):
         st.error(f"File not found: {path}")

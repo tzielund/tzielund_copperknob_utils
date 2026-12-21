@@ -164,7 +164,8 @@ elif show == "Not analyzed":
 elif show == "Errors":
     view = view[view["error"] != ""]
 
-st.caption(f"{len(view):,} of {len(df):,} songs match.")
+st.caption(f"{len(view):,} of {len(df):,} songs match. "
+           "Click the box at the left of a row to play that song.")
 
 event = st.dataframe(
     view.drop(columns=["beats", "analyzed", "sample_rate", "albumartist", "composer", "discnumber"]),
@@ -192,23 +193,24 @@ event = st.dataframe(
     },
 )
 
-st.download_button("Download filtered CSV",
-                   view[mc.CSV_COLUMNS].to_csv(index=False).encode("utf-8-sig"),
-                   file_name="music_catalog.csv", mime="text/csv")
-
-# Selected song
+# Selected song: the player sits right under the table so it's in view.
 rows = event.selection.rows if event and event.selection else []
 if rows:
     song = view.iloc[rows[0]]
-    st.subheader(f"{song['title']} — {song['artist']}")
-    st.caption(song["path"])
-    if song["error"]:
-        st.error(song["error"])
-    st.audio(song["path"])
-    beats = song["beats"] if isinstance(song["beats"], list) else []
-    if beats:
-        st.write(f"{len(beats)} beats detected. First beats: "
-                 + ", ".join(f"{b:.2f}" for b in beats[:8]) + " …")
+    with st.container(border=True):
+        st.markdown(f"**▶ {song['title']}** — {song['artist']}"
+                    + (f" · *{song['album']}*" if song["album"] else ""))
+        st.audio(song["path"], autoplay=True)
+        details = [song["path"]]
+        if pd.notna(song["bpm"]):
+            details.insert(0, f"{song['bpm']:.1f} BPM · first beat {song['first_beat_s']:.2f} s")
+        st.caption(" · ".join(details))
+        if song["error"]:
+            st.error(song["error"])
+
+st.download_button("Download filtered CSV",
+                   view[mc.CSV_COLUMNS].to_csv(index=False).encode("utf-8-sig"),
+                   file_name="music_catalog.csv", mime="text/csv")
 
 # BPM distribution
 if len(analyzed):

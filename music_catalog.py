@@ -126,6 +126,21 @@ def load_all_records() -> list[dict]:
     return records
 
 
+def song_choices() -> dict[str, str]:
+    """"Artist — Title" label -> path for analyzed songs that still exist, sorted.
+
+    For search-as-you-type song pickers (st.selectbox) on other pages.
+    """
+    songs = {}
+    for r in load_all_records():
+        if r.get("analyzed") and Path(r["path"]).exists():
+            label = f"{r.get('artist') or '?'} — {r.get('title') or Path(r['path']).stem}"
+            if label in songs:
+                label += f"  ({r.get('album', '')})"
+            songs[label] = r["path"]
+    return dict(sorted(songs.items(), key=lambda kv: kv[0].lower()))
+
+
 # ─── derived fields ─────────────────────────────────────────────────────────
 # Computed from stored data on load rather than saved, so changing them never
 # needs a re-scan.

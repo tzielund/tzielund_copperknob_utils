@@ -30,15 +30,7 @@ st.caption("Gradually change a song's tempo, segment by segment, without changin
 
 @st.cache_data(ttl=60, show_spinner=False)
 def catalog_songs() -> dict[str, str]:
-    """Label -> path for analyzed catalog songs that still exist."""
-    songs = {}
-    for r in mc.load_all_records():
-        if r.get("analyzed") and Path(r["path"]).exists():
-            label = f"{r.get('artist') or '?'} — {r.get('title') or Path(r['path']).stem}"
-            if label in songs:
-                label += f"  ({r.get('album', '')})"
-            songs[label] = r["path"]
-    return dict(sorted(songs.items(), key=lambda kv: kv[0].lower()))
+    return mc.song_choices()
 
 
 @st.cache_data(show_spinner="Detecting beats…", persist="disk")
@@ -132,8 +124,8 @@ st.subheader("Ramp")
 mode = st.radio("Set the ramp by", ["Speed (%)", "BPM"], horizontal=True)
 c1, c2, c3 = st.columns(3)
 if mode == "Speed (%)":
-    start_pct = c1.number_input("Start speed (%)", 50, 200, 100, step=1)
-    end_pct = c2.number_input("End speed (%)", 50, 200, 120, step=1)
+    start_pct = c1.number_input("Start speed (%)", 50, 200, 80, step=1)
+    end_pct = c2.number_input("End speed (%)", 50, 200, 110, step=1)
     start_f, end_f = start_pct / 100, end_pct / 100
     base_bpm = bpm
 else:
@@ -141,8 +133,8 @@ else:
         "Song's BPM", 30.0, 300.0, float(round(bpm, 1)), step=0.5,
         help="Detected tempo. Beat trackers sometimes report double or half the tempo you "
              "feel; correct it here so the start and end BPM mean what you expect.")
-    start_bpm = c1.number_input("Start BPM", 30.0, 300.0, float(round(base_bpm, 1)), step=1.0)
-    end_bpm = c2.number_input("End BPM", 30.0, 300.0, float(round(base_bpm * 1.2, 1)), step=1.0)
+    start_bpm = c1.number_input("Start BPM", 30.0, 300.0, float(round(base_bpm * 0.8, 1)), step=1.0)
+    end_bpm = c2.number_input("End BPM", 30.0, 300.0, float(round(base_bpm * 1.1, 1)), step=1.0)
     start_f, end_f = start_bpm / base_bpm, end_bpm / base_bpm
 
 c1, c2 = st.columns(2)
