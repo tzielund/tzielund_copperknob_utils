@@ -1,5 +1,6 @@
 # Secrets / credentials
 .environ.sh
+lastfm_api_key.txt
 *.pem
 *-client*.json
 *client-secret*.json

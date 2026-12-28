@@ -15,6 +15,9 @@ Each record holds:
     (tempo_drift, tempo_min_bpm and tempo_max_bpm are derived from `beats`
     on load; see add_derived)
     key, key_confidence                     chroma + Krumhansl-Schmuckler profiles
+    onset_profile, meter_scores             raw rhythm measurements (see rhythm_features);
+    (meter, meter_confidence, feel, swing_8th and swing_16th are derived
+    from them on load)
     rms_db, peak_db, dynamic_range_db       loudness
     error                                   set when tags or analysis failed
 
@@ -49,7 +52,7 @@ DEFAULT_ROOTS = [
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg"}
 
 # Bump when the analysis changes so existing records are recomputed.
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2  # 2: onset_profile + meter_scores (swing, meter)
 ANALYSIS_SR = 22050
 
 # Columns written to catalog.csv, in order. `beats` stays in the JSON only.
@@ -58,6 +61,7 @@ CSV_COLUMNS = [
     "tracknumber", "discnumber", "composer",
     "duration_s", "bpm", "bpm_tag", "tempo_drift", "tempo_min_bpm", "tempo_max_bpm",
     "tempo_variation", "beat_count", "first_beat_s",
+    "meter", "meter_confidence", "feel", "swing_8th", "swing_16th",
     "key", "key_confidence", "rms_db", "peak_db", "dynamic_range_db",
     "bitrate_kbps", "sample_rate", "analyzed", "error", "path",
 ]
@@ -168,9 +172,99 @@ def tempo_drift(beats: list[float]) -> tuple[float, float, float] | None:
     return round(float(hi / lo - 1), 4), round(float(lo), 1), round(float(hi), 1)
 
 
+METER_MIN_SCORE = 0.01      # below this neither grouping explains the accents: "uncertain"
+METER_MIN_MARGIN = 0.5      # (triple - duple) / (triple + duple) needed to call it
+SWING_THRESHOLD = 1.25      # long:short ratio above which a subdivision counts as swung
+PEAK_PROMINENCE = 0.08
+
+
+def meter_from_scores(scores: dict) -> tuple[str, float | None]:
+    """Call 3/4 vs 4/4 from the stored per-grouping scores (see rhythm_features).
+
+    Compares grouping in 3 with grouping in 4. They share no factor, so a strong
+    2- or 4-beat pattern can't masquerade as 3 or the reverse. Returns (meter,
+    confidence) with meter "3/4", "4/4" or "" when the evidence is too weak.
+    """
+    if not scores:
+        return "", None
+    triple = sum(s["3"] for s in scores.values()) / len(scores)
+    duple = sum(s["4"] for s in scores.values()) / len(scores)
+    if triple + duple <= 0:
+        return "", None
+    margin = (triple - duple) / (triple + duple)
+    if max(triple, duple) < METER_MIN_SCORE or abs(margin) < METER_MIN_MARGIN:
+        return "", round(abs(margin), 3)
+    return ("3/4" if margin > 0 else "4/4"), round(abs(margin), 3)
+
+
+def _profile_peaks(profile: list[float]) -> list[tuple[float, float]]:
+    """(phase, height) of the peaks of a beat-folded onset profile, rotated so
+    the strongest pulse is at phase 0. Phases run 0..1 across one beat."""
+    import numpy as np
+    from scipy.signal import find_peaks
+
+    prof = np.asarray(profile, dtype=float)
+    if prof.max() <= 0:
+        return []
+    prof = np.roll(prof / prof.max(), -int(np.argmax(prof)))
+    n = len(prof)
+    padded = np.concatenate([prof[-1:], prof, prof[:1]])  # circular, so phase 0 can't be lost
+    idx, _ = find_peaks(padded, prominence=PEAK_PROMINENCE)
+    peaks = []
+    for i in idx:
+        j = i - 1
+        if 0 < j < n:  # skip the main pulse itself
+            # parabolic interpolation for a sub-bin phase
+            a, b, c = padded[i - 1], padded[i], padded[i + 1]
+            d = 0.5 * (a - c) / (a - 2 * b + c) if (a - 2 * b + c) else 0.0
+            peaks.append(((j + d) / n, float(b)))
+    return peaks
+
+
+def _long_short(p: float) -> float:
+    """Off-beat position within a pulse -> long:short ratio. 0.5 -> 1.0, 2/3 -> 2.0.
+    Symmetric, so a beat grid locked onto the off-beats reads the same."""
+    p = min(max(p, 1 - p), 0.95)
+    return p / (1 - p)
+
+
+def feel_from_profile(profile: list[float]) -> tuple[str, float | None, float | None]:
+    """Classify the rhythmic feel from the beat-folded onset profile.
+
+    Returns (feel, swing_8th, swing_16th):
+      feel: "triplet" (12/8-style, onsets at 1/3 and 2/3 but not 1/2),
+            "swung 8ths", "swung 16ths", "straight", or "" if unclear.
+      swing_8th / swing_16th: long:short ratios at the beat and half-beat level.
+    Swung 16ths can also be swung 8ths with the tempo detected at half speed.
+    """
+    if not profile:
+        return "", None, None
+    peaks = _profile_peaks(profile)
+    if not peaks:
+        return "", None, None
+    near = lambda x, tol=0.05: [h for p, h in peaks if abs(p - x) <= tol]  # noqa: E731
+    if near(1 / 3) and near(2 / 3) and not near(0.5, 0.04):
+        return "triplet", 2.0, None
+
+    eighth = max(((p, h) for p, h in peaks if 0.25 <= p <= 0.75), key=lambda ph: ph[1], default=None)
+    swing_8th = round(_long_short(eighth[0]), 2) if eighth else None
+    sixteenths = [(p % 0.5) / 0.5 for p, h in peaks if 0.06 < p % 0.5 < 0.44]
+    swing_16th = round(sum(_long_short(q) for q in sixteenths) / len(sixteenths), 2) if sixteenths else None
+
+    if swing_8th is not None and swing_8th >= SWING_THRESHOLD:
+        return "swung 8ths", swing_8th, swing_16th
+    if swing_16th is not None and swing_16th >= SWING_THRESHOLD and (swing_8th or 1.0) < SWING_THRESHOLD:
+        return "swung 16ths", swing_8th, swing_16th
+    if swing_8th is not None or swing_16th is not None:
+        return "straight", swing_8th, swing_16th
+    return "", None, None
+
+
 def add_derived(record: dict) -> dict:
     drift = tempo_drift(record["beats"]) if record.get("beats") else None
     record["tempo_drift"], record["tempo_min_bpm"], record["tempo_max_bpm"] = drift or (None, None, None)
+    record["meter"], record["meter_confidence"] = meter_from_scores(record.get("meter_scores") or {})
+    record["feel"], record["swing_8th"], record["swing_16th"] = feel_from_profile(record.get("onset_profile") or [])
     return record
 
 
@@ -217,6 +311,64 @@ def estimate_key(chroma) -> tuple[str, float]:
     return best_name, round(confidence, 3)
 
 
+CHROMA_HOP = 512     # fine enough to sync chroma to beats for meter detection
+ONSET_HOP = 128      # ~6 ms, so swing positions within a beat are resolvable
+PROFILE_BINS = 96    # phases per beat in onset_profile
+HIGH_BAND_HZ = 3000  # hi-hats and cymbals carry the swing
+BASS_BAND_HZ = 200   # kick and bass mark downbeats
+
+
+def rhythm_features(y, sr: int, beats, chroma) -> dict:
+    """Raw measurements behind meter and swing, stored so the calls made from
+    them (meter_from_scores, feel_from_profile) can be tuned without a re-scan.
+
+    onset_profile: high-band onset strength averaged across every
+        beat at PROFILE_BINS phases. Off-beat peaks show straight (1/2) vs
+        swung (~2/3) subdivisions.
+    meter_scores: for bass hits, all onsets and chord changes, the
+        share of their beat-to-beat variance explained by position in a bar of
+        2, 3 or 4 beats.
+    """
+    import librosa
+    import numpy as np
+
+    # No harmonic/percussive separation: it cost ~15 s a song and didn't change the results.
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, hop_length=ONSET_HOP, n_mels=128)
+    mel_db = librosa.power_to_db(mel)
+    freqs = librosa.mel_frequencies(n_mels=128, fmax=sr / 2)
+    env_high = librosa.onset.onset_strength(S=mel_db[freqs >= HIGH_BAND_HZ], sr=sr, hop_length=ONSET_HOP)
+    env_bass = librosa.onset.onset_strength(S=mel_db[freqs <= BASS_BAND_HZ], sr=sr, hop_length=ONSET_HOP)
+    env_all = librosa.onset.onset_strength(S=mel_db, sr=sr, hop_length=ONSET_HOP)
+
+    # Swing: fold the high-band onsets onto one beat.
+    t = librosa.frames_to_time(np.arange(len(env_high)), sr=sr, hop_length=ONSET_HOP)
+    phases = (np.arange(PROFILE_BINS) + 0.5) / PROFILE_BINS
+    rows = [np.interp(a + phases * (b - a), t, env_high) for a, b in zip(beats[:-1], beats[1:])]
+    profile = np.mean(rows, axis=0)
+    profile = profile / profile.max() if profile.max() > 0 else profile
+
+    # Meter: per-beat accents and chord changes, grouped in bars of 2, 3 and 4.
+    onset_frames = librosa.time_to_frames(beats, sr=sr, hop_length=ONSET_HOP)
+    w = 3
+    def at_beats(env):
+        return np.array([env[max(0, f - w): f + w + 1].max() for f in onset_frames if f + w < len(env)])
+    chroma_frames = librosa.time_to_frames(beats, sr=sr, hop_length=CHROMA_HOP)
+    bc = librosa.util.sync(chroma, chroma_frames, aggregate=np.median)
+    bc = bc / (np.linalg.norm(bc, axis=0, keepdims=True) + 1e-9)
+    chord_change = np.r_[0.0, 1 - np.sum(bc[:, 1:] * bc[:, :-1], axis=0)]
+
+    def grouping_share(x, m):
+        n = len(x) // m * m
+        if n < 4 * m or x[:n].var() == 0:
+            return 0.0
+        return float(x[:n].reshape(-1, m).mean(axis=0).var() / x[:n].var())
+
+    scores = {}
+    for name, x in (("bass", at_beats(env_bass)), ("onset", at_beats(env_all)), ("chord", chord_change)):
+        scores[name] = {str(m): round(grouping_share(np.asarray(x, dtype=float), m), 4) for m in (2, 3, 4)}
+    return {"onset_profile": [round(float(v), 3) for v in profile], "meter_scores": scores}
+
+
 def analyze_audio(audio_path: Path) -> dict:
     import librosa
     import numpy as np
@@ -239,8 +391,10 @@ def analyze_audio(audio_path: Path) -> dict:
     else:
         out["tempo_variation"] = None
 
-    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=2048)
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=CHROMA_HOP)
     out["key"], out["key_confidence"] = estimate_key(chroma)
+    if len(beats) >= 16:
+        out.update(rhythm_features(y, sr, beats, chroma))
 
     rms = librosa.feature.rms(y=y)[0]
     rms_db = librosa.amplitude_to_db(rms, ref=1.0)

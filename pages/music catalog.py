@@ -3,7 +3,8 @@
 The page reads the per-song JSON records in `music_catalog/records/`, so it
 shows partial results while a scan is still running. Scans run as a separate
 background process (they take a while for a big collection) and keep going if
-this page is closed.
+this page is closed. The music4dance lookup (`m4d_lookup.py`) runs the same way
+and its dance-style votes are joined onto the table.
 """
 
 import os
@@ -15,7 +16,9 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import m4d_lookup as m4d
 import music_catalog as mc
+import popularity as pop
 
 st.set_page_config(page_title="Music Catalog", layout="wide")
 st.title("Music Catalog")
@@ -45,18 +48,30 @@ def start_scan(roots: list[str], workers: int, tags_only: bool) -> None:
                     files=0, total=0, done=0, failed=0, current="starting…", roots=roots)
 
 
+@st.fragment(run_every=3)
+def scan_progress() -> None:
+    """Progress bar that updates itself every few seconds while a scan runs.
+
+    Only this fragment reruns, so the table and a playing song aren't disturbed.
+    When the scan ends, the whole page reruns once to load the new songs.
+    """
+    status = mc.read_status()
+    if not scan_is_running(status):
+        st.rerun()
+    total, done = status.get("total", 0), status.get("done", 0)
+    elapsed = time.time() - status.get("started", time.time())
+    eta = f", about {elapsed / done * (total - done) / 60:.0f} min left" if done else ""
+    st.progress(done / total if total else 0.0,
+                text=f"Scanning: {done} of {total} files{eta}. Now: {status.get('current', '')}")
+    st.caption("New songs appear in the table when the scan finishes.")
+
+
 status = mc.read_status()
 running = scan_is_running(status)
 
 with st.expander("Scan", expanded=running or not mc.RECORDS_DIR.exists()):
     if running:
-        total, done = status.get("total", 0), status.get("done", 0)
-        elapsed = time.time() - status.get("started", time.time())
-        eta = f", about {elapsed / done * (total - done) / 60:.0f} min left" if done else ""
-        st.progress(done / total if total else 0.0,
-                    text=f"Scanning: {done} of {total} files{eta}. Now: {status.get('current', '')}")
-        if st.button("Refresh"):
-            st.rerun()
+        scan_progress()
     else:
         if status.get("state") == "finished":
             st.caption(f"Last scan finished {time.strftime('%Y-%m-%d %H:%M', time.localtime(status['updated']))}: "
@@ -81,24 +96,100 @@ with st.expander("Scan", expanded=running or not mc.RECORDS_DIR.exists()):
             st.code("\n".join(LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))
 
 
+# ─── music4dance lookup ─────────────────────────────────────────────────────
+
+M4D_LOG_PATH = mc.CATALOG_DIR / "m4d_lookup.log"
+
+
+def start_m4d_lookup(retry: bool) -> None:
+    mc.CATALOG_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "m4d_lookup.py"] + (["--retry"] if retry else [])
+    log = open(M4D_LOG_PATH, "w", encoding="utf-8")
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags,
+                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    m4d.write_status(state="running", started=time.time(), updated=time.time(),
+                     total=0, done=0, found=0, current="starting…")
+
+
+@st.fragment(run_every=3)
+def m4d_progress() -> None:
+    status = m4d.read_status()
+    if not scan_is_running(status):
+        st.rerun()
+    total, done = status.get("total", 0), status.get("done", 0)
+    elapsed = time.time() - status.get("started", time.time())
+    eta = f", about {elapsed / done * (total - done) / 60:.0f} min left" if done else ""
+    st.progress(done / total if total else 0.0,
+                text=f"Looking up: {done} of {total} songs, {status.get('found', 0)} found{eta}. "
+                     f"Now: {status.get('current', '')}")
+    st.caption("Styles appear in the table when the lookup finishes.")
+
+
+m4d_status = m4d.read_status()
+m4d_running = scan_is_running(m4d_status)
+
+with st.expander("music4dance lookup", expanded=m4d_running):
+    if m4d_running:
+        m4d_progress()
+    else:
+        if m4d_status.get("state") == "finished":
+            st.caption(f"Last lookup finished {time.strftime('%Y-%m-%d %H:%M', time.localtime(m4d_status['updated']))}: "
+                       f"{m4d_status.get('found', 0)} of {m4d_status.get('done', 0)} songs found.")
+        st.caption("Finds catalog songs on music4dance.net and records their dance-style votes. It reads "
+                   "one artist page per artist, 2 s apart (music4dance asks bots to stay out of its search), "
+                   "so the first full run takes about an hour. Later runs only look up songs not checked yet.")
+        c1, c2 = st.columns(2)
+        if c1.button("Look up songs not checked yet", type="primary"):
+            start_m4d_lookup(retry=False)
+            st.rerun()
+        if c2.button("Re-check songs not found"):
+            start_m4d_lookup(retry=True)
+            st.rerun()
+    if M4D_LOG_PATH.exists():
+        with st.popover("Lookup log"):
+            st.code("\n".join(M4D_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))
+
+
 # ─── catalog ────────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=15, show_spinner="Loading catalog…")
-def load_catalog() -> pd.DataFrame:
+def load_catalog(scan_key: tuple, m4d_key: float, pop_key: tuple) -> pd.DataFrame:
+    # scan_key changes when a scan ends and m4d_key when lookups are saved, so new data loads right away.
     records = mc.load_all_records()
     df = pd.DataFrame(records, columns=[*mc.CSV_COLUMNS, "beats"])
     df = df[[Path(p).exists() for p in df["path"]]] if len(df) else df
     for col in ["duration_s", "bpm", "tempo_drift", "tempo_min_bpm", "tempo_max_bpm",
                 "tempo_variation", "beat_count", "first_beat_s",
-                "key_confidence", "rms_db", "peak_db", "dynamic_range_db", "bitrate_kbps"]:
+                "meter_confidence", "swing_8th", "swing_16th", "key_confidence", "rms_db", "peak_db", "dynamic_range_db", "bitrate_kbps"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["year"] = pd.to_numeric(df["year"], errors="coerce").astype("Int64")
-    for col in ["artist", "title", "album", "albumartist", "genre", "key", "error"]:
+    for col in ["artist", "title", "album", "albumartist", "genre", "key", "meter", "feel", "error"]:
         df[col] = df[col].fillna("")
+    matches, names = m4d.load_matches(), m4d.dance_names()
+    found = [matches.get(p) if matches.get(p, {}).get("status") == "found" else None for p in df["path"]]
+    df["m4d_styles"] = [m4d.styles_text(m["votes"], names) if m else "" for m in found]
+    df["m4d_dances"] = [[names.get(k, k) for k in m["votes"]] if m else [] for m in found]
+    df["m4d_tempo"] = pd.to_numeric(pd.Series([m.get("tempo") if m else None for m in found], index=df.index),
+                                    errors="coerce")
+    df["m4d_url"] = [m["url"] if m else "" for m in found]
+    df["m4d_status"] = [matches.get(p, {}).get("status", "") for p in df["path"]]
+    popularity, ratings = pop.load_popularity(), pop.load_ratings()
+    tiers = [ratings.get(p, {}).get("tier") for p in df["path"]]
+    df["priority"] = [f"{t} · {pop.TIERS[t]}" if isinstance(t, int) else (pop.TIERS[t] if t else "") for t in tiers]
+    df["familiarity"] = pd.to_numeric(pd.Series([pop.familiarity(popularity.get(p)) for p in df["path"]],
+                                                index=df.index), errors="coerce")
+    bb = [(popularity.get(p) or {}).get("billboard") for p in df["path"]]
+    lf = [(popularity.get(p) or {}).get("lastfm") for p in df["path"]]
+    df["billboard_peak"] = pd.to_numeric(pd.Series([b["peak"] if b else None for b in bb], index=df.index), errors="coerce")
+    df["lastfm_listeners"] = pd.to_numeric(pd.Series([x["listeners"] if x else None for x in lf], index=df.index),
+                                           errors="coerce")
     return df.sort_values(["artist", "album", "tracknumber", "title"], key=lambda s: s.astype(str).str.lower())
 
 
-df = load_catalog()
+df = load_catalog(("running",) if running else (status.get("state"), status.get("updated")),
+                  m4d.MATCHES_PATH.stat().st_mtime if m4d.MATCHES_PATH.exists() else 0.0,
+                  tuple(f.stat().st_mtime if f.exists() else 0.0 for f in (pop.POPULARITY_PATH, pop.RATINGS_PATH)))
 if df.empty:
     st.info("No catalog yet. Start a scan above.")
     st.stop()
@@ -114,9 +205,23 @@ m4.metric("Total time", f"{df['duration_s'].sum() / 3600:.1f} h")
 with st.sidebar:
     st.header("Filter")
     query = st.text_input("Search title / artist / album")
+    priorities = st.multiselect(
+        "Priority", [f"{t} · {l}" if isinstance(t, int) else l for t, l in pop.TIERS.items()] + ["Not rated"],
+        help="Your own tiers, set on the Rate Songs page.")
+    min_familiarity = st.slider("Min familiarity", 0.0, 1.0, 0.0, 0.05,
+                                help="0–1 from Billboard Hot 100 history (weighted to 1975–95) and Last.fm listeners.")
     artists = st.multiselect("Artist", sorted(a for a in df["artist"].unique() if a))
     genres = st.multiselect("Genre", sorted(g for g in df["genre"].unique() if g))
     keys = st.multiselect("Key", sorted(k for k in df["key"].unique() if k))
+    m4d_dances = st.multiselect(
+        "Dance style (music4dance)", sorted({d for ds in df["m4d_dances"] for d in ds}),
+        help="Songs with at least one music4dance vote for any of these styles.")
+    meters = st.multiselect("Meter", ["3/4", "4/4", "uncertain"],
+                            help="Beats per bar, from how accents and chord changes group. "
+                                 "12/8 songs tracked on their triplet pulse show as 3/4.")
+    feels = st.multiselect("Feel", ["straight", "swung 8ths", "swung 16ths", "triplet", "uncertain"],
+                           help="Swung 8ths: shuffle / swing (ECS, jive, blues). Swung 16ths: funk-style "
+                                "swing, or swung 8ths with the BPM detected at half speed.")
     bpm_range = st.slider("BPM", 40, 220, (40, 220))
     half_double = st.checkbox("Also match half / double time", True,
                               help="Beat trackers often report half or double the felt tempo.")
@@ -143,6 +248,17 @@ if genres:
     view = view[view["genre"].isin(genres)]
 if keys:
     view = view[view["key"].isin(keys)]
+if priorities:
+    view = view[view["priority"].replace("", "Not rated").isin(priorities)]
+if min_familiarity > 0:
+    view = view[view["familiarity"] >= min_familiarity]
+if m4d_dances:
+    wanted = set(m4d_dances)
+    view = view[view["m4d_dances"].apply(lambda ds: bool(wanted.intersection(ds)))]
+if meters:
+    view = view[view["meter"].replace("", "uncertain").isin(meters) & (view["analyzed"] == True)]  # noqa: E712
+if feels:
+    view = view[view["feel"].replace("", "uncertain").isin(feels) & (view["analyzed"] == True)]  # noqa: E712
 if bpm_range != (40, 220):
     lo, hi = bpm_range
     in_range = view["bpm"].between(lo, hi)
@@ -168,7 +284,7 @@ st.caption(f"{len(view):,} of {len(df):,} songs match. "
            "Click the box at the left of a row to play that song.")
 
 event = st.dataframe(
-    view.drop(columns=["beats", "analyzed", "sample_rate", "albumartist", "composer", "discnumber"]),
+    view.drop(columns=["beats", "m4d_dances", "m4d_status", "analyzed", "sample_rate", "albumartist", "composer", "discnumber"]),
     hide_index=True,
     width="stretch",
     on_select="rerun",
@@ -184,11 +300,27 @@ event = st.dataframe(
         "tempo_max_bpm": st.column_config.NumberColumn("Fastest BPM", format="%.0f"),
         "tempo_variation": st.column_config.NumberColumn("Tempo var.", format="%.3f"),
         "first_beat_s": st.column_config.NumberColumn("First beat (s)", format="%.2f"),
+        "meter": "Meter",
+        "meter_confidence": st.column_config.NumberColumn(
+            "Meter conf.", format="%.2f", help="0–1: how clearly 3 or 4 beat grouping wins."),
+        "feel": "Feel",
+        "swing_8th": st.column_config.NumberColumn(
+            "Swing (8ths)", format="%.2f", help="Long:short ratio of 8th notes. 1.0 straight, 2.0 full triplet swing."),
+        "swing_16th": st.column_config.NumberColumn(
+            "Swing (16ths)", format="%.2f", help="Long:short ratio at the 16th-note level."),
         "key_confidence": st.column_config.NumberColumn("Key conf.", format="%.2f"),
         "rms_db": st.column_config.NumberColumn("Loudness (dB)", format="%.1f"),
         "peak_db": st.column_config.NumberColumn("Peak (dB)", format="%.1f"),
         "dynamic_range_db": st.column_config.NumberColumn("Dyn. range (dB)", format="%.1f"),
         "bitrate_kbps": "kbps",
+        "priority": "Priority",
+        "familiarity": st.column_config.ProgressColumn("Familiarity", min_value=0.0, max_value=1.0, format="%.2f"),
+        "billboard_peak": st.column_config.NumberColumn("Hot 100 peak", format="#%d"),
+        "lastfm_listeners": st.column_config.NumberColumn("Last.fm listeners", format="localized"),
+        "m4d_styles": st.column_config.TextColumn(
+            "music4dance styles", help="Net votes per dance style on music4dance.net (top 4)."),
+        "m4d_tempo": st.column_config.NumberColumn("m4d BPM", format="%.0f"),
+        "m4d_url": st.column_config.LinkColumn("m4d", display_text="open"),
         "year": st.column_config.NumberColumn("Year", format="%d"),
     },
 )
@@ -203,13 +335,27 @@ if rows:
         st.audio(song["path"], autoplay=True)
         details = [song["path"]]
         if pd.notna(song["bpm"]):
-            details.insert(0, f"{song['bpm']:.1f} BPM · first beat {song['first_beat_s']:.2f} s")
+            details.insert(0, f"{song['bpm']:.1f} BPM · first beat {song['first_beat_s']:.2f} s"
+                              + (f" · {song['meter']}" if song["meter"] else "")
+                              + (f" · {song['feel']}" if song["feel"] else ""))
         st.caption(" · ".join(details))
+        if song["m4d_styles"]:
+            st.markdown(f"**music4dance:** {song['m4d_styles']} · [song page]({song['m4d_url']})")
+        elif song["m4d_status"]:
+            st.caption({"not_found": "Not found on music4dance (artist is there, this title isn't).",
+                        "no_artist": "Artist not found on music4dance.",
+                        "error": "music4dance lookup failed; try again."}.get(song["m4d_status"], ""))
+        if st.button("Look up on music4dance" if not song["m4d_status"] else "Look up again",
+                     disabled=m4d_running, help="Runs in the background lookup instead while it's going."):
+            with st.spinner("Checking music4dance…"):
+                m4d.save_match(song["path"], m4d.lookup_record(song.to_dict(), refresh=True))
+            st.rerun()
         if song["error"]:
             st.error(song["error"])
 
 st.download_button("Download filtered CSV",
-                   view[mc.CSV_COLUMNS].to_csv(index=False).encode("utf-8-sig"),
+                   view[[*mc.CSV_COLUMNS, "priority", "familiarity", "billboard_peak", "lastfm_listeners",
+                         "m4d_styles", "m4d_tempo", "m4d_url"]].to_csv(index=False).encode("utf-8-sig"),
                    file_name="music_catalog.csv", mime="text/csv")
 
 # BPM distribution
