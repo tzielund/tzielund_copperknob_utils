@@ -10,22 +10,18 @@ artist pages are cached for ARTIST_CACHE_DAYS, so re-runs only fetch new artists
 Files (all under music_catalog/, gitignored):
     m4d_artists/{hash}.json   parsed artist page: songs, votes, tempo; empty list if unknown
     m4d_dances.json           dance code -> name (e.g. NC2 -> Night Club Two Step)
-    m4d_matches.json          catalog path -> match result (see lookup_record)
-    m4d_status.json           batch progress, polled by the catalog page
+    m4d_matches.json          catalog path -> match result (see lookup_record); manual
+                              reviews from pages/m4d review.py add "review" (see set_review)
 
-CLI (run from the repo root):
-    uv run python m4d_lookup.py              # look up songs not checked yet
-    uv run python m4d_lookup.py --limit 20   # just the first 20
-    uv run python m4d_lookup.py --retry      # re-check songs previously not found
+Lookups run from pages/m4d review.py, one artist at a time (or one song from the
+catalog page). There is deliberately no whole-catalog batch run.
 """
 
 from __future__ import annotations
 
-import argparse
 import difflib
 import hashlib
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -43,7 +39,6 @@ TITLE_MATCH_MIN = 0.88  # difflib ratio for a fuzzy title match
 ARTIST_DIR = mc.CATALOG_DIR / "m4d_artists"
 DANCES_PATH = mc.CATALOG_DIR / "m4d_dances.json"
 MATCHES_PATH = mc.CATALOG_DIR / "m4d_matches.json"
-STATUS_PATH = mc.CATALOG_DIR / "m4d_status.json"
 
 _last_request = 0.0
 
@@ -128,6 +123,21 @@ def artist_songs(artist: str, refresh: bool = False) -> list[dict]:
     return songs
 
 
+def cached_artist_songs(artist: str) -> list[dict] | None:
+    """The cached artist page's songs, without fetching. None if never fetched."""
+    path = _artist_cache_path(artist)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))["songs"]
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def artist_page_url(artist: str) -> str:
+    return ARTIST_URL + quote(artist)
+
+
 def dance_names() -> dict[str, str]:
     try:
         return json.loads(DANCES_PATH.read_text(encoding="utf-8"))
@@ -178,6 +188,12 @@ def artist_candidates(record: dict) -> list[str]:
     return out
 
 
+def main_artist(record: dict) -> str:
+    """The lead artist, without feat./with credits: groups songs the way music4dance's artist pages do."""
+    raw = record.get("artist") or record.get("albumartist") or ""
+    return _FEAT_ANY.split(raw)[0].strip(" )]") or raw
+
+
 def _the_toggled(name: str) -> str:
     return name[4:] if name.lower().startswith("the ") else f"The {name}"
 
@@ -216,14 +232,45 @@ def lookup_record(record: dict, refresh: bool = False) -> dict:
         artist_known = True
         song, score = best_match(title, songs)
         if song:
-            result = {"status": "found", "m4d_id": song["id"], "url": DETAIL_URL + song["id"],
-                      "m4d_title": song["title"], "m4d_artist": song["artist"] or artist,
-                      "tempo": song["tempo"], "votes": song["votes"], "score": score}
+            result = song_result(song, artist, score)
             break
     if result["status"] != "found" and artist_known:
         result = {"status": "not_found"}
     result.update(artists_tried=tried, checked=time.time())
     return result
+
+
+def song_result(song: dict, artist: str, score: float | None) -> dict:
+    """A "found" match result for one music4dance song."""
+    return {"status": "found", "m4d_id": song["id"], "url": DETAIL_URL + song["id"],
+            "m4d_title": song["title"], "m4d_artist": song["artist"] or artist,
+            "tempo": song["tempo"], "votes": song["votes"], "score": score}
+
+
+def set_review(path: str, verdict: str | None, song: dict | None = None, artist: str = "") -> None:
+    """Record a manual review of one song's match. Reviewed songs are skipped by batch lookups.
+        "confirmed"  the automatic match is right
+        "manual"     use `song` (from an artist page) instead
+        "rejected"   the song isn't on music4dance; drop the automatic match
+        None         clear the review (keeps the current match)
+    """
+    matches = load_matches()
+    current = matches.get(path, {})
+    kept = {k: current[k] for k in ("artists_tried", "checked") if k in current}
+    if verdict == "manual" and song:
+        result = {**song_result(song, artist, None), **kept}
+    elif verdict == "rejected":
+        # keep the automatic result so undoing the review can restore it
+        result = {"status": "rejected", **kept, "rejected_id": current.get("m4d_id"),
+                  "before_review": {k: v for k, v in current.items() if k not in ("review", "reviewed")}}
+    elif verdict is None and current.get("before_review"):
+        result = current["before_review"]
+    else:
+        result = {k: v for k, v in current.items() if k not in ("review", "reviewed")}
+    if verdict:
+        result.update(review=verdict, reviewed=time.time())
+    matches[path] = result
+    _write_json(MATCHES_PATH, matches)
 
 
 # ─── storage ────────────────────────────────────────────────────────────────
@@ -253,63 +300,3 @@ def styles_text(votes: dict, names: dict | None = None, limit: int = 4) -> str:
     """{'WCS': 12, 'NC2': 4} -> 'West Coast Swing 12 · Night Club Two Step 4'."""
     names = names if names is not None else dance_names()
     return " · ".join(f"{names.get(k, k)} {v}" for k, v in list(votes.items())[:limit])
-
-
-def write_status(**fields) -> None:
-    _write_json(STATUS_PATH, fields)
-
-
-def read_status() -> dict:
-    try:
-        return json.loads(STATUS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-
-
-# ─── batch ──────────────────────────────────────────────────────────────────
-
-def run(limit: int | None = None, retry: bool = False) -> None:
-    started = time.time()
-    matches = load_matches()
-    records = [r for r in mc.load_all_records()
-               if Path(r["path"]).exists() and (r.get("artist") or r.get("albumartist"))]
-    todo = [r for r in records
-            if r["path"] not in matches or (retry and matches[r["path"]]["status"] != "found")]
-    # Group by artist so each artist page is fetched once, back to back.
-    todo.sort(key=lambda r: (str(r.get("artist", "")).lower(), str(r.get("title", "")).lower()))
-    if limit:
-        todo = todo[:limit]
-    found = done = 0
-    print(f"{len(records)} catalog songs; looking up {len(todo)}.", flush=True)
-
-    def status(state: str, current: str = "") -> None:
-        write_status(state=state, pid=os.getpid(), started=started, updated=time.time(),
-                     total=len(todo), done=done, found=found, current=current)
-
-    status("running")
-    for r in todo:
-        label = f"{r.get('artist')} — {r.get('title')}"
-        status("running", label)
-        try:
-            result = lookup_record(r)
-        except Exception as e:  # noqa: BLE001 - network hiccup: record and move on
-            result = {"status": "error", "error": str(e), "checked": time.time()}
-        save_match(r["path"], result)
-        done += 1
-        found += result["status"] == "found"
-        votes = styles_text(result.get("votes", {})) if result["status"] == "found" else ""
-        print(f"[{done}/{len(todo)}] {label}: {result['status']} {votes}", flush=True)
-    status("finished")
-    print(f"Done in {(time.time() - started) / 60:.1f} min; {found} of {done} found.", flush=True)
-
-
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--limit", type=int, help="look up at most this many songs")
-    ap.add_argument("--retry", action="store_true", help="re-check songs not found before")
-    args = ap.parse_args()
-    run(limit=args.limit, retry=args.retry)
-
-
-if __name__ == "__main__":
-    main()

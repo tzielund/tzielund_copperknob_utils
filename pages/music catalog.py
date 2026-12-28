@@ -3,8 +3,8 @@
 The page reads the per-song JSON records in `music_catalog/records/`, so it
 shows partial results while a scan is still running. Scans run as a separate
 background process (they take a while for a big collection) and keep going if
-this page is closed. The music4dance lookup (`m4d_lookup.py`) runs the same way
-and its dance-style votes are joined onto the table.
+this page is closed. music4dance dance-style votes (`m4d_lookup.py`, checked
+artist by artist on the music4dance Review page) are joined onto the table.
 """
 
 import os
@@ -96,61 +96,6 @@ with st.expander("Scan", expanded=running or not mc.RECORDS_DIR.exists()):
             st.code("\n".join(LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))
 
 
-# ─── music4dance lookup ─────────────────────────────────────────────────────
-
-M4D_LOG_PATH = mc.CATALOG_DIR / "m4d_lookup.log"
-
-
-def start_m4d_lookup(retry: bool) -> None:
-    mc.CATALOG_DIR.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "m4d_lookup.py"] + (["--retry"] if retry else [])
-    log = open(M4D_LOG_PATH, "w", encoding="utf-8")
-    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags,
-                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    m4d.write_status(state="running", started=time.time(), updated=time.time(),
-                     total=0, done=0, found=0, current="starting…")
-
-
-@st.fragment(run_every=3)
-def m4d_progress() -> None:
-    status = m4d.read_status()
-    if not scan_is_running(status):
-        st.rerun()
-    total, done = status.get("total", 0), status.get("done", 0)
-    elapsed = time.time() - status.get("started", time.time())
-    eta = f", about {elapsed / done * (total - done) / 60:.0f} min left" if done else ""
-    st.progress(done / total if total else 0.0,
-                text=f"Looking up: {done} of {total} songs, {status.get('found', 0)} found{eta}. "
-                     f"Now: {status.get('current', '')}")
-    st.caption("Styles appear in the table when the lookup finishes.")
-
-
-m4d_status = m4d.read_status()
-m4d_running = scan_is_running(m4d_status)
-
-with st.expander("music4dance lookup", expanded=m4d_running):
-    if m4d_running:
-        m4d_progress()
-    else:
-        if m4d_status.get("state") == "finished":
-            st.caption(f"Last lookup finished {time.strftime('%Y-%m-%d %H:%M', time.localtime(m4d_status['updated']))}: "
-                       f"{m4d_status.get('found', 0)} of {m4d_status.get('done', 0)} songs found.")
-        st.caption("Finds catalog songs on music4dance.net and records their dance-style votes. It reads "
-                   "one artist page per artist, 2 s apart (music4dance asks bots to stay out of its search), "
-                   "so the first full run takes about an hour. Later runs only look up songs not checked yet.")
-        c1, c2 = st.columns(2)
-        if c1.button("Look up songs not checked yet", type="primary"):
-            start_m4d_lookup(retry=False)
-            st.rerun()
-        if c2.button("Re-check songs not found"):
-            start_m4d_lookup(retry=True)
-            st.rerun()
-    if M4D_LOG_PATH.exists():
-        with st.popover("Lookup log"):
-            st.code("\n".join(M4D_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]))
-
-
 # ─── catalog ────────────────────────────────────────────────────────────────
 
 @st.cache_data(ttl=15, show_spinner="Loading catalog…")
@@ -174,6 +119,7 @@ def load_catalog(scan_key: tuple, m4d_key: float, pop_key: tuple) -> pd.DataFram
                                     errors="coerce")
     df["m4d_url"] = [m["url"] if m else "" for m in found]
     df["m4d_status"] = [matches.get(p, {}).get("status", "") for p in df["path"]]
+    df["m4d_review"] = [matches.get(p, {}).get("review", "") for p in df["path"]]
     popularity, ratings = pop.load_popularity(), pop.load_ratings()
     tiers = [ratings.get(p, {}).get("tier") for p in df["path"]]
     df["priority"] = [f"{t} · {pop.TIERS[t]}" if isinstance(t, int) else (pop.TIERS[t] if t else "") for t in tiers]
@@ -216,6 +162,8 @@ with st.sidebar:
     m4d_dances = st.multiselect(
         "Dance style (music4dance)", sorted({d for ds in df["m4d_dances"] for d in ds}),
         help="Songs with at least one music4dance vote for any of these styles.")
+    m4d_match = st.radio("music4dance match", ["Any", "Matched", "No match", "Not checked"], horizontal=True,
+                         help="No match: looked up, but not found on music4dance (or the lookup failed).")
     meters = st.multiselect("Meter", ["3/4", "4/4", "uncertain"],
                             help="Beats per bar, from how accents and chord changes group. "
                                  "12/8 songs tracked on their triplet pulse show as 3/4.")
@@ -255,6 +203,12 @@ if min_familiarity > 0:
 if m4d_dances:
     wanted = set(m4d_dances)
     view = view[view["m4d_dances"].apply(lambda ds: bool(wanted.intersection(ds)))]
+if m4d_match == "Matched":
+    view = view[view["m4d_status"] == "found"]
+elif m4d_match == "No match":
+    view = view[~view["m4d_status"].isin(["found", ""])]
+elif m4d_match == "Not checked":
+    view = view[view["m4d_status"] == ""]
 if meters:
     view = view[view["meter"].replace("", "uncertain").isin(meters) & (view["analyzed"] == True)]  # noqa: E712
 if feels:
@@ -284,7 +238,7 @@ st.caption(f"{len(view):,} of {len(df):,} songs match. "
            "Click the box at the left of a row to play that song.")
 
 event = st.dataframe(
-    view.drop(columns=["beats", "m4d_dances", "m4d_status", "analyzed", "sample_rate", "albumartist", "composer", "discnumber"]),
+    view.drop(columns=["beats", "m4d_dances", "m4d_status", "m4d_review", "analyzed", "sample_rate", "albumartist", "composer", "discnumber"]),
     hide_index=True,
     width="stretch",
     on_select="rerun",
@@ -344,9 +298,13 @@ if rows:
         elif song["m4d_status"]:
             st.caption({"not_found": "Not found on music4dance (artist is there, this title isn't).",
                         "no_artist": "Artist not found on music4dance.",
+                        "rejected": "Not on music4dance (automatic match rejected on the music4dance review page).",
                         "error": "music4dance lookup failed; try again."}.get(song["m4d_status"], ""))
-        if st.button("Look up on music4dance" if not song["m4d_status"] else "Look up again",
-                     disabled=m4d_running, help="Runs in the background lookup instead while it's going."):
+        if song["m4d_review"]:
+            st.caption("music4dance match reviewed by hand; change it on the music4dance Review page.")
+        elif st.button("Look up on music4dance" if not song["m4d_status"] else "Look up again",
+                     help="Checks just this song. To check and review an artist's songs together, "
+                          "use the music4dance Review page."):
             with st.spinner("Checking music4dance…"):
                 m4d.save_match(song["path"], m4d.lookup_record(song.to_dict(), refresh=True))
             st.rerun()
@@ -358,16 +316,74 @@ st.download_button("Download filtered CSV",
                          "m4d_styles", "m4d_tempo", "m4d_url"]].to_csv(index=False).encode("utf-8-sig"),
                    file_name="music_catalog.csv", mime="text/csv")
 
-# BPM distribution
-if len(analyzed):
-    st.subheader("BPM distribution")
-    chart_df = view.dropna(subset=["bpm"])
+# Distribution of one metric across the filtered songs
+def _rhythm(row) -> str:
+    return f"{row['meter'] or '?'} · {row['feel'] or 'uncertain'}"
+
+
+# label -> (kind, function of the filtered view returning a Series of values, axis title / bin step)
+DISTRIBUTIONS = {
+    "Dance style (music4dance)": ("cat", lambda v: v["m4d_dances"].explode().dropna()),
+    "Rhythm (meter · feel)": ("cat", lambda v: v[v["analyzed"] == True].apply(_rhythm, axis=1)),  # noqa: E712
+    "Feel": ("cat", lambda v: v[v["analyzed"] == True]["feel"].replace("", "uncertain")),  # noqa: E712
+    "Meter": ("cat", lambda v: v[v["analyzed"] == True]["meter"].replace("", "uncertain")),  # noqa: E712
+    "Priority": ("cat", lambda v: v["priority"].replace("", "Not rated")),
+    "Key": ("cat", lambda v: v["key"][v["key"] != ""]),
+    "Genre": ("cat", lambda v: v["genre"][v["genre"] != ""]),
+    "Decade": ("cat", lambda v: (v["year"].dropna() // 10 * 10).astype(int).astype(str) + "s"),
+    "BPM": ("num", lambda v: v["bpm"].dropna(), 5),
+    "music4dance tempo": ("num", lambda v: v["m4d_tempo"].dropna(), 5),
+    "Swing ratio (8ths)": ("num", lambda v: v["swing_8th"].dropna(), 0.1),
+    "Tempo drift (%)": ("num", lambda v: (v["tempo_drift"] * 100).dropna(), 1),
+    "Familiarity": ("num", lambda v: v["familiarity"].dropna(), 0.05),
+    "Length (min)": ("num", lambda v: (v["duration_s"] / 60).dropna(), 0.5),
+}
+CATEGORY_LIMIT = 25  # longer category lists (genre) keep the most common and fold the rest into "Other"
+
+st.subheader("Distribution")
+metric = st.selectbox("Show the distribution of", list(DISTRIBUTIONS), index=list(DISTRIBUTIONS).index("BPM"))
+kind, values_of, *rest = DISTRIBUTIONS[metric]
+values = values_of(view)
+if metric == "Dance style (music4dance)":
+    with_data = int((view["m4d_dances"].str.len() > 0).sum())
+    st.caption(f"{with_data:,} of {len(view):,} filtered songs have music4dance votes; "
+               "a song counts once under each style it has votes for.")
+else:
+    st.caption(f"{len(values):,} of {len(view):,} filtered songs have a value.")
+
+if values.empty:
+    st.info("No data for this metric among the filtered songs.")
+elif kind == "cat":
+    counts = values.value_counts()
+    if len(counts) > CATEGORY_LIMIT:
+        counts = pd.concat([counts.iloc[:CATEGORY_LIMIT - 1],
+                            pd.Series({"Other": counts.iloc[CATEGORY_LIMIT - 1:].sum()})])
+    chart_df = counts.rename_axis("value").reset_index(name="songs")
+    chart_df["share"] = chart_df["songs"] / len(view)
     st.vega_lite_chart(
-        chart_df[["bpm"]],
+        chart_df,
         {
-            "mark": "bar",
+            "height": max(120, 26 * len(chart_df)),
+            "mark": {"type": "bar", "cornerRadiusEnd": 4, "tooltip": True},
             "encoding": {
-                "x": {"field": "bpm", "type": "quantitative", "bin": {"step": 5}, "title": "BPM"},
+                "y": {"field": "value", "type": "nominal", "title": None,
+                      "sort": {"field": "songs", "order": "descending"}},
+                "x": {"field": "songs", "type": "quantitative", "title": "Songs"},
+                "tooltip": [{"field": "value", "title": metric},
+                            {"field": "songs", "title": "Songs"},
+                            {"field": "share", "title": "Share of filtered", "format": ".0%"}],
+            },
+        },
+        width="stretch",
+    )
+else:
+    step = rest[0]
+    st.vega_lite_chart(
+        pd.DataFrame({"value": values.astype(float)}),
+        {
+            "mark": {"type": "bar", "cornerRadiusEnd": 4, "tooltip": True},
+            "encoding": {
+                "x": {"field": "value", "type": "quantitative", "bin": {"step": step}, "title": metric},
                 "y": {"aggregate": "count", "type": "quantitative", "title": "Songs"},
             },
         },
