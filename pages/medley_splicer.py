@@ -29,6 +29,7 @@ import soundfile as sf
 import streamlit as st
 
 import music_catalog as mc
+import popularity as pop
 
 MEDLEY_OUTPUT_DIR = "medley_output/"
 TARGET_SR = 44100
@@ -335,6 +336,138 @@ def _swap_segments(i, j):
             del st.session_state[b]
 
 
+# ─── "Similar songs" sidebar filters ────────────────────────────────────────
+# Narrow the catalog search for segments 2+ to songs that splice well with the
+# first one: similar BPM, same meter and feel, similar swing. They're filled in
+# from segment 1's song whenever it changes, then can be adjusted by hand.
+BPM_RANGE = (40, 220)
+SWING_RANGE = (1.0, 3.0)
+FEELS = ["straight", "swung 8ths", "swung 16ths", "triplet", "uncertain"]
+METERS = ["4/4", "3/4", "uncertain"]
+PRIORITIES = [f"{t} · {l}" if isinstance(t, int) else l for t, l in pop.TIERS.items()] + ["Not rated"]
+
+
+def _priority_label(tier):
+    if tier is None:
+        return "Not rated"
+    return f"{tier} · {pop.TIERS[tier]}" if isinstance(tier, int) else pop.TIERS[tier]
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _catalog_rhythm():
+    """path -> {bpm, meter, feel, swing, priority} for the analyzed songs in the search."""
+    paths = set(_catalog_songs().values())
+    ratings = pop.load_ratings()
+    return {
+        r["path"]: {
+            "bpm": r.get("bpm"),
+            "meter": r.get("meter") or "uncertain",
+            "feel": r.get("feel") or "uncertain",
+            "swing": r.get("swing_8th"),
+            "priority": _priority_label(ratings.get(r["path"], {}).get("tier")),
+        }
+        for r in mc.load_all_records()
+        if r.get("path") in paths
+    }
+
+
+def _fill_filters_from(path):
+    ref = _catalog_rhythm().get(path)
+    if not ref:
+        return False
+    if ref["bpm"]:
+        lo, hi = round(ref["bpm"] * 0.94), round(ref["bpm"] * 1.06)
+        st.session_state["sim_bpm"] = (max(lo, BPM_RANGE[0]), min(hi, BPM_RANGE[1]))
+    st.session_state["sim_meter"] = [] if ref["meter"] == "uncertain" else [ref["meter"]]
+    st.session_state["sim_feel"] = [] if ref["feel"] == "uncertain" else [ref["feel"]]
+    if ref["swing"] and ref["feel"] != "triplet":
+        s = min(max(float(ref["swing"]), SWING_RANGE[0]), SWING_RANGE[1])
+        st.session_state["sim_swing"] = (round(max(s - 0.15, SWING_RANGE[0]), 2),
+                                         round(min(s + 0.15, SWING_RANGE[1]), 2))
+    else:
+        st.session_state["sim_swing"] = SWING_RANGE
+    return True
+
+
+def _clear_filters():
+    st.session_state["sim_bpm"] = BPM_RANGE
+    st.session_state["sim_meter"] = []
+    st.session_state["sim_feel"] = []
+    st.session_state["sim_swing"] = SWING_RANGE
+    st.session_state["sim_half_double"] = False
+    st.session_state["sim_priority"] = []
+
+
+def _matches_filters(info):
+    lo, hi = st.session_state["sim_bpm"]
+    if (lo, hi) != BPM_RANGE:
+        bpm = info["bpm"]
+        if not bpm:
+            return False
+        candidates = [bpm, bpm * 2, bpm / 2] if st.session_state["sim_half_double"] else [bpm]
+        if not any(lo <= b <= hi for b in candidates):
+            return False
+    if st.session_state["sim_meter"] and info["meter"] not in st.session_state["sim_meter"]:
+        return False
+    if st.session_state["sim_feel"] and info["feel"] not in st.session_state["sim_feel"]:
+        return False
+    if st.session_state["sim_priority"] and info["priority"] not in st.session_state["sim_priority"]:
+        return False
+    s_lo, s_hi = st.session_state["sim_swing"]
+    if (s_lo, s_hi) != SWING_RANGE and not (info["swing"] and s_lo <= info["swing"] <= s_hi):
+        return False
+    return True
+
+
+if "sim_bpm" not in st.session_state:
+    _clear_filters()
+st.session_state.setdefault("sim_priority", [])
+# Re-fill the filters when segment 1's song changes (search pick, Pick…, typed
+# path, a loaded cuts file, or a reorder).
+_first_path = st.session_state.get("medley_path_0", "")
+if _first_path != st.session_state.get("_sim_ref_path"):
+    st.session_state["_sim_ref_path"] = _first_path
+    _fill_filters_from(_first_path)
+
+with st.sidebar:
+    st.header("Similar songs")
+    st.caption("Narrows the catalog search for segments 2 and up. "
+               "Filled in from segment 1's song; adjust as you like.")
+    st.slider("BPM", *BPM_RANGE, step=1, key="sim_bpm")
+    st.checkbox("Also match half / double time", key="sim_half_double",
+                help="Count a song at half or double this BPM range as a match, e.g. 64 BPM for 128.")
+    st.multiselect("Meter", METERS, key="sim_meter", placeholder="Any meter")
+    st.multiselect("Feel", FEELS, key="sim_feel", placeholder="Any feel",
+                   help="Swung 8ths: shuffle / swing. Swung 16ths: funk-style swing, or swung 8ths "
+                        "with the BPM detected at half speed.")
+    st.slider("Swing ratio (8ths)", *SWING_RANGE, step=0.05, key="sim_swing",
+              help="Long:short ratio of 8th notes. 1.0 straight, 2.0 full triplet swing. "
+                   "The full range means any.")
+    st.multiselect("Priority", PRIORITIES, key="sim_priority", placeholder="Any priority",
+                   help="Your own tiers, set on the Rate Songs page. Not filled in from segment 1.")
+    ref_col, clear_col = st.columns(2)
+    ref_col.button("Reset to segment 1", on_click=_fill_filters_from, args=(_first_path,),
+                   disabled=_first_path not in _catalog_rhythm(), width="stretch")
+    clear_col.button("Clear filters", on_click=_clear_filters, width="stretch")
+    _rhythm = _catalog_rhythm()
+    _similar = {label: p for label, p in _catalog_songs().items()
+                if p in _rhythm and p != _first_path and _matches_filters(_rhythm[p])}
+    st.caption(f"{len(_similar)} of {len(_rhythm)} catalog songs match.")
+    if _first_path and _first_path not in _rhythm:
+        st.caption("Segment 1's song isn't an analyzed catalog song, so the filters weren't filled in.")
+
+
+def _song_label(label, path):
+    info = _catalog_rhythm().get(path)
+    if not info:
+        return label
+    bits = [f"{info['bpm']:.0f} BPM" if info["bpm"] else None,
+            info["meter"] if info["meter"] != "uncertain" else None,
+            info["feel"] if info["feel"] != "uncertain" else None]
+    bits = [b for b in bits if b]
+    return f"{label}  ·  {' · '.join(bits)}" if bits else label
+
+
 segments = []
 for i in range(int(n_segments)):
     title_col, up_col, dn_col = st.columns([8, 1, 1])
@@ -359,11 +492,21 @@ for i in range(int(n_segments)):
 
     catalog_songs = _catalog_songs()
     if catalog_songs:
+        # Segment 1 searches the whole catalog; later ones only the songs that
+        # pass the sidebar's similar-song filters.
+        options = catalog_songs if i == 0 else _similar
+        if i == 0:
+            placeholder = "Search the music catalog by artist or title…"
+        elif options:
+            placeholder = f"Search {len(options)} similar songs by artist or title…"
+        else:
+            placeholder = "No catalog songs match the sidebar filters"
         st.selectbox(
             "Search the music catalog",
-            list(catalog_songs),
+            list(options),
             index=None,
-            placeholder="Search the music catalog by artist or title…",
+            format_func=lambda label: _song_label(label, catalog_songs[label]),
+            placeholder=placeholder,
             key=f"catalog_pick_{i}",
             on_change=_use_catalog_song,
             args=(i,),
