@@ -23,7 +23,7 @@ uv add <pkg>                              # add a dependency (updates pyproject.
 ## Architecture
 
 ### Streamlit app
-- `copperknob_hack.py` is just the landing page. Each file in `pages/` is an independent page that Streamlit discovers automatically. Some filenames contain spaces.
+- `copperknob_hack.py` is the entry point. It builds the sidebar with `st.navigation`, grouping the pages under headings (`PAGES`). That turns off Streamlit's automatic `pages/` discovery, so **a new page file must be added to `PAGES`** or it won't appear. Each file in `pages/` is an independent page, and some filenames contain spaces. Spotify OAuth keeps `url_path="spotify_oauth"`, because Spotify's redirect URI points there.
 - Shared helpers live as top-level modules in the repo root and are imported directly by pages, e.g. `import spotify_util`:
   - `spotify_util.py`: Spotify Web API calls with a JSON file cache under `spotify_cache/`. Functions take a `headers` dict.
   - `spotify_streamlit_util.py`: gets a token (cached in `spotify_web_token.txt` for 1 hour) and builds `get_headers()`. Also has count-it-out script helpers.
