@@ -138,6 +138,70 @@ def artist_page_url(artist: str) -> str:
     return ARTIST_URL + quote(artist)
 
 
+# ─── finding and buying new songs (pages/find new songs.py) ─────────────────
+# music4dance's own buy buttons carry its Apple and Amazon affiliate tags, so a
+# purchase through these links credits the site. Spotify links are listen-only.
+ITUNES_AFFILIATE = "11lwtf"
+AMAZON_TAG = "msc4dnc-20"
+SEARCH_URL = "https://www.music4dance.net/song/filterSearch?filter="
+_SONG_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def search_url(dance: str = "", tempo_min: int | None = None, tempo_max: int | None = None) -> str:
+    """A music4dance song search for one dance code and tempo range, for the user to
+    open in their own browser. (robots.txt keeps this tool itself out of search.)
+    Filter cells: v2-action-dances-sort-text-purchase-user-tempoMin-tempoMax."""
+    cells = ["v2", "Index", dance, "", "", "", "", str(tempo_min or ""), str(tempo_max or "")]
+    return SEARCH_URL + quote("-".join(cells).rstrip("-"))
+
+
+def song_id_from(text: str) -> str | None:
+    """The music4dance song id in a pasted song link (or a bare id)."""
+    m = _SONG_ID.search(text or "")
+    return m.group(0).lower() if m else None
+
+
+def song_details(song_id: str) -> dict | None:
+    """One song page -> parse_song() fields plus its albums and store ids:
+    albums: [{album, track, itunes_song, itunes_album, spotify_track}]. None if not found."""
+    html = _get(DETAIL_URL + song_id)
+    history = (_page_json(html, "model_") or {}).get("songHistory")
+    if not history:
+        return None
+    song = parse_song(history)
+    albums: dict[str, dict] = {}
+    keys = {"IS": "itunes_song", "IA": "itunes_album", "SS": "spotify_track"}
+    for p in history.get("properties", []):
+        name, value = p.get("name") or "", p.get("value") or ""
+        m = re.fullmatch(r"(Album|Track|Purchase):(\d+)(?::([A-Z]{2}))?", name)
+        if not m:
+            continue
+        album = albums.setdefault(m.group(2), {})
+        field = m.group(1).lower() if m.group(1) != "Purchase" else keys.get(m.group(3))
+        if field:
+            album[field] = value  # later edits win; an empty value clears
+    song["albums"] = [a for a in albums.values() if a.get("album")]
+    song["url"] = DETAIL_URL + song["id"]
+    return song
+
+
+def purchase_links(song: dict) -> list[tuple[str, str]]:
+    """(label, url) buy/listen links for a song_details() result."""
+    links = []
+    itunes = next((a for a in song.get("albums", []) if a.get("itunes_song") and a.get("itunes_album")), None)
+    if itunes:
+        links.append(("Apple / iTunes",
+                      f"https://itunes.apple.com/album/id{itunes['itunes_album']}?i={itunes['itunes_song']}"
+                      f"&uo=4&at={ITUNES_AFFILIATE}"))
+    query = f"{song.get('artist', '')} {song.get('title', '')}".strip()
+    if query:
+        links.append(("Amazon MP3", f"https://www.amazon.com/s?i=digital-music&k={quote(query)}&tag={AMAZON_TAG}"))
+    spotify = next((a["spotify_track"] for a in song.get("albums", []) if a.get("spotify_track")), None)
+    if spotify:
+        links.append(("Spotify (listen)", f"https://open.spotify.com/track/{spotify}"))
+    return links
+
+
 def dance_names() -> dict[str, str]:
     try:
         return json.loads(DANCES_PATH.read_text(encoding="utf-8"))

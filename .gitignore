@@ -1,6 +1,7 @@
 # Secrets / credentials
 .environ.sh
 lastfm_api_key.txt
+copperknob_api_token.txt
 *.pem
 *-client*.json
 *client-secret*.json
