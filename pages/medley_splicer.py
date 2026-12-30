@@ -144,11 +144,15 @@ def _apply_cuts_data(cuts_data, source_label):
         if "start_time" in seg:
             st.session_state[f"start_time_{i}"] = float(seg["start_time"])
         st.session_state[f"duration_{i}"] = int(seg.get("duration_beats", 32))
-    joins = cuts_data.get("joins", {})
-    for i in range(1, MAX_SEGMENTS):
-        fx = joins.get(str(i), {})
-        for base in FX_KEY_BASES:
-            st.session_state[f"{base}_{i}"] = fx.get(base, FX_DEFAULTS[base])
+    fx = cuts_data.get("sound_effect")
+    if fx is None:  # files saved while effects were per join: use the first join's
+        joins = cuts_data.get("joins") or {}
+        fx = joins[min(joins, key=int)] if joins else {}
+        fx.setdefault("fx_on", bool(fx))
+    if not fx:  # saved before effects existed: no effect, as it was made
+        fx = {"fx_on": False}
+    for key in FX_KEYS:
+        st.session_state[key] = fx.get(key, FX_DEFAULTS[key])
     st.session_state["_load_success"] = f"Loaded {source_label} ({len(segs)} segments)"
 
 
@@ -293,14 +297,14 @@ def mix_clicks(slice_y, beat_times, slice_start_t, sr, click_volume):
         mixed = mixed / peak
     return mixed
 
-# ─── sound effects at the joins ─────────────────────────────────────────────
-# Each join (keyed by the index of the segment it leads into) can mix a short
-# effect file (whoosh, record scratch, horn…) in at the point where the next
-# segment's start beat lands.
+# ─── sound effect at the joins ──────────────────────────────────────────────
+# One optional effect file (whoosh, record scratch, horn…) for the whole medley,
+# mixed in at every join, at the point where the next segment's start beat lands.
 FX_ALIGNS = ["Starts on the join", "Ends on the join", "Centered on the join"]
-FX_KEY_BASES = ("fx_path", "fx_volume", "fx_align")
-FX_DEFAULTS = {"fx_path": "", "fx_volume": 1.0, "fx_align": FX_ALIGNS[0]}
-MAX_SEGMENTS = 12
+DEFAULT_FX_PATH = os.path.abspath("library/dragon-studio-simple-whoosh-382724.mp3")
+FX_DEFAULTS = {"fx_on": os.path.exists(DEFAULT_FX_PATH), "fx_path": DEFAULT_FX_PATH, "fx_volume": 1.0,
+               "fx_align": "Centered on the join"}
+FX_KEYS = tuple(FX_DEFAULTS)
 
 
 def join_offset(len_a, len_b, style, crossfade_samples):
@@ -317,13 +321,14 @@ def join_offset(len_a, len_b, style, crossfade_samples):
     return len_a - crossfade_samples
 
 
-def join_effect(i):
-    """(path, volume, align) for the join into segment i, or None if it has no usable effect."""
-    path = (st.session_state.get(f"fx_path_{i}") or "").strip()
+def join_effect():
+    """(path, volume, align) of the medley's sound effect, or None if it's off or has no usable file."""
+    if not st.session_state.get("fx_on"):
+        return None
+    path = (st.session_state.get("fx_path") or "").strip()
     if not path or not os.path.exists(path):
         return None
-    return (path, float(st.session_state.get(f"fx_volume_{i}", 1.0)),
-            st.session_state.get(f"fx_align_{i}", FX_ALIGNS[0]))
+    return path, float(st.session_state.get("fx_volume", 1.0)), st.session_state.get("fx_align", FX_ALIGNS[0])
 
 
 def mix_effects(y, events):
@@ -343,20 +348,10 @@ def mix_effects(y, events):
     return y / peak if peak > 1.0 else y
 
 
-def _pick_effect(i):
+def _pick_effect():
     path = file_picker.pick_file("Choose a sound effect", ["wav", "mp3", "m4a", "flac", "ogg"], "Audio files")
     if path:
-        st.session_state[f"fx_path_{i}"] = path
-
-
-def _clear_effect(i):
-    st.session_state[f"fx_path_{i}"] = ""
-
-
-def _copy_effect_to_all(i):
-    for j in range(1, int(st.session_state.get("n_segments", 2))):
-        for base in FX_KEY_BASES:
-            st.session_state[f"{base}_{j}"] = st.session_state.get(f"{base}_{i}", FX_DEFAULTS[base])
+        st.session_state["fx_path"] = path
 
 
 SEGMENT_KEY_BASES = ("medley_path", "start_unit", "start_beat", "start_time", "duration")
@@ -523,6 +518,28 @@ def _song_label(label, path):
     bits = [b for b in bits if b]
     return f"{label}  ·  {' · '.join(bits)}" if bits else label
 
+
+for key in FX_KEYS:
+    # Re-set every run: Streamlit drops a widget's value on runs where it isn't
+    # drawn, and the effect settings are hidden while the toggle is off.
+    st.session_state[key] = st.session_state.get(key, FX_DEFAULTS[key])
+# A toggle rather than an expander: expander arrows are an icon font, which
+# doesn't render in the user's browser (its name shows over the label).
+if st.toggle("Sound effect at every join", key="fx_on",
+             help="Mixes one short sound into each transition, in the previews and the stitched medley."):
+    with st.container(border=True):
+        fx_path_col, fx_pick_col = st.columns([6, 1], vertical_alignment="bottom")
+        fx_path = fx_path_col.text_input(
+            "Effect file", key="fx_path", placeholder="A short WAV or MP3: whoosh, record scratch, air horn…")
+        fx_pick_col.button("Pick…", key="fx_pick", on_click=_pick_effect, width="stretch")
+        fx_align_col, fx_vol_col = st.columns(2)
+        fx_align_col.radio(
+            "Timing", FX_ALIGNS, key="fx_align",
+            help="The join is where the next segment's start beat lands. 'Ends on the join' suits "
+                 "a rising whoosh; 'Starts on the join' a hit or horn on the downbeat.")
+        fx_vol_col.slider("Effect volume", 0.0, 2.0, step=0.1, key="fx_volume")
+        if fx_path and not os.path.exists(fx_path.strip()):
+            st.warning(f"Effect file not found: {fx_path}")
 
 segments = []
 for i in range(int(n_segments)):
@@ -722,34 +739,13 @@ for i in range(int(n_segments)):
         head_end_idx = beat_to_sample(head_end_beat, b["beat_times"], b["sr"], len(b["y"]))
         head = b["y"][b["start_idx"]:head_end_idx]
         cf_samples = int(crossfade_ms / 1000 * b["sr"])
-        for base in FX_KEY_BASES:
-            st.session_state.setdefault(f"{base}_{i}", FX_DEFAULTS[base])
-        with st.expander(f"Sound effect at the join into segment {i + 1}",
-                         expanded=bool(st.session_state[f"fx_path_{i}"])):
-            fx_path_col, fx_pick_col, fx_clear_col = st.columns([5, 1, 1], vertical_alignment="bottom")
-            fx_path = fx_path_col.text_input(
-                "Effect file", key=f"fx_path_{i}",
-                placeholder="A short WAV or MP3: whoosh, record scratch, air horn…")
-            fx_pick_col.button("Pick…", key=f"fx_pick_{i}", on_click=_pick_effect, args=(i,))
-            fx_clear_col.button("Remove", key=f"fx_clear_{i}", on_click=_clear_effect, args=(i,),
-                                disabled=not fx_path)
-            fx_align_col, fx_vol_col = st.columns(2)
-            fx_align_col.radio(
-                "Timing", FX_ALIGNS, key=f"fx_align_{i}", horizontal=True,
-                help="The join is where the next segment's start beat lands. 'Ends on the join' suits "
-                     "a rising whoosh; 'Starts on the join' a hit or horn on the downbeat.")
-            fx_vol_col.slider("Effect volume", 0.0, 2.0, step=0.1, key=f"fx_volume_{i}")
-            st.button("Use this effect at every join", key=f"fx_all_{i}", on_click=_copy_effect_to_all,
-                      args=(i,), disabled=not fx_path)
-            if fx_path and not os.path.exists(fx_path.strip()):
-                st.warning(f"Effect file not found: {fx_path}")
         if len(tail) == 0 or len(head) == 0:
             st.caption(
                 f"Transition from segment {len(segments) - 1}: empty slice, nothing to preview"
             )
         else:
             snippet = crossfade_pieces(tail, head, transition_style, cf_samples)
-            if fx := join_effect(i):
+            if fx := join_effect():
                 snippet = mix_effects(snippet, [(join_offset(len(tail), len(head), transition_style, cf_samples), *fx)])
             st.caption(
                 f"Transition from segment {len(segments) - 1}: "
@@ -795,10 +791,7 @@ if save_col.button("Save cut points"):
         else:
             seg_record["start_time"] = float(st.session_state.get(f"start_time_{i}", 0.0))
         cuts_data["segments"].append(seg_record)
-    cuts_data["joins"] = {
-        str(i): {base: st.session_state.get(f"{base}_{i}", FX_DEFAULTS[base]) for base in FX_KEY_BASES}
-        for i in range(1, len(segments)) if (st.session_state.get(f"fx_path_{i}") or "").strip()
-    }
+    cuts_data["sound_effect"] = {key: st.session_state.get(key, FX_DEFAULTS[key]) for key in FX_KEYS}
     with open(cuts_path, "w") as f:
         json.dump(cuts_data, f, indent=2)
     st.success(f"Saved {cuts_path}")
@@ -818,10 +811,10 @@ if stitch_col.button("Stitch medley"):
 
     output = pieces[0][1]
     fx_events = []  # positions stay valid: later joins only change the output's tail
-    for idx, nxt in pieces[1:]:
+    for _, nxt in pieces[1:]:
         at = join_offset(len(output), len(nxt), transition_style, crossfade_samples)
         output = crossfade_pieces(output, nxt, transition_style, crossfade_samples)
-        if fx := join_effect(idx):
+        if fx := join_effect():
             fx_events.append((at, *fx))
     if fx_events:
         output = mix_effects(output, fx_events)
