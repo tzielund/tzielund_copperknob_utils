@@ -2,11 +2,10 @@
 
 For each input audio file, pick a start beat and an end beat. The output is the
 concatenation of those slices, with an optional short crossfade at each splice
-so the join doesn't click.
+so the join doesn't click, and an optional sound effect at each join.
 
-Prereqs:
-    uv add librosa moviepy
-    brew install ffmpeg
+MP3 output is encoded with the ffmpeg bundled with imageio-ffmpeg
+(tempo_ramp.ffmpeg_exe()), so no system ffmpeg is needed.
 """
 
 import http.server
@@ -28,7 +27,9 @@ import numpy as np
 import soundfile as sf
 import streamlit as st
 
+import file_picker
 import music_catalog as mc
+import tempo_ramp
 import popularity as pop
 
 MEDLEY_OUTPUT_DIR = "medley_output/"
@@ -108,17 +109,8 @@ def analyze_for_medley(audio_path):
 
 
 def pick_audio_file():
-    """Open the macOS file picker and return the selected path (or None)."""
-    script = (
-        'POSIX path of (choose file with prompt "Choose audio file" '
-        'of type {"public.audio", "mp3", "wav", "m4a", "flac"})'
-    )
-    result = subprocess.run(
-        ["osascript", "-e", script], capture_output=True, text=True, timeout=300
-    )
-    if result.returncode == 0 and result.stdout.strip():
-        return result.stdout.strip()
-    return None
+    """Open the native file picker and return the selected audio path (or None)."""
+    return file_picker.pick_file("Choose audio file", ["mp3", "wav", "m4a", "flac"], "Audio files")
 
 
 def beat_to_sample(beat, beat_times, sr, total_samples):
@@ -152,6 +144,11 @@ def _apply_cuts_data(cuts_data, source_label):
         if "start_time" in seg:
             st.session_state[f"start_time_{i}"] = float(seg["start_time"])
         st.session_state[f"duration_{i}"] = int(seg.get("duration_beats", 32))
+    joins = cuts_data.get("joins", {})
+    for i in range(1, MAX_SEGMENTS):
+        fx = joins.get(str(i), {})
+        for base in FX_KEY_BASES:
+            st.session_state[f"{base}_{i}"] = fx.get(base, FX_DEFAULTS[base])
     st.session_state["_load_success"] = f"Loaded {source_label} ({len(segs)} segments)"
 
 
@@ -172,16 +169,9 @@ def _do_load_cuts():
     to be picked up by widgets on the next rerun (which Streamlit performs automatically
     after the callback returns).
     """
-    script = (
-        'POSIX path of (choose file with prompt "Choose cut points JSON" '
-        'of type {"public.json", "public.text", "json"})'
-    )
-    result = subprocess.run(
-        ["osascript", "-e", script], capture_output=True, text=True, timeout=300
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        return
-    _load_cuts_from_path(result.stdout.strip())
+    path = file_picker.pick_file("Choose cut points JSON", ["json"], "Cut points")
+    if path:
+        _load_cuts_from_path(path)
 
 
 def _do_load_selected():
@@ -302,6 +292,72 @@ def mix_clicks(slice_y, beat_times, slice_start_t, sr, click_volume):
     if peak > 1.0:
         mixed = mixed / peak
     return mixed
+
+# ─── sound effects at the joins ─────────────────────────────────────────────
+# Each join (keyed by the index of the segment it leads into) can mix a short
+# effect file (whoosh, record scratch, horn…) in at the point where the next
+# segment's start beat lands.
+FX_ALIGNS = ["Starts on the join", "Ends on the join", "Centered on the join"]
+FX_KEY_BASES = ("fx_path", "fx_volume", "fx_align")
+FX_DEFAULTS = {"fx_path": "", "fx_volume": 1.0, "fx_align": FX_ALIGNS[0]}
+MAX_SEGMENTS = 12
+
+
+def join_offset(len_a, len_b, style, crossfade_samples):
+    """Where b's first sample (its start beat) lands in crossfade_pieces(a, b)'s output.
+    Mirrors crossfade_pieces' cases."""
+    if style == "Hard cut" or crossfade_samples <= 0:
+        return len_a
+    if style == "Long fade with silence":
+        if len_a < crossfade_samples or len_b < crossfade_samples:
+            return len_a
+        return len_a + crossfade_samples  # after the fade-out and the gap
+    if len_a <= crossfade_samples or len_b <= crossfade_samples:
+        return len_a
+    return len_a - crossfade_samples
+
+
+def join_effect(i):
+    """(path, volume, align) for the join into segment i, or None if it has no usable effect."""
+    path = (st.session_state.get(f"fx_path_{i}") or "").strip()
+    if not path or not os.path.exists(path):
+        return None
+    return (path, float(st.session_state.get(f"fx_volume_{i}", 1.0)),
+            st.session_state.get(f"fx_align_{i}", FX_ALIGNS[0]))
+
+
+def mix_effects(y, events):
+    """Mix effects into y. events: [(sample, path, volume, align)], positions in y.
+    Extends y with silence if an effect runs past its end; normalizes if it clips."""
+    y = np.array(y, dtype=np.float32, copy=True)
+    for at, path, volume, align in events:
+        fx, _ = _load_audio_samples(path)
+        start = at if align == FX_ALIGNS[0] else at - len(fx) if align == FX_ALIGNS[1] else at - len(fx) // 2
+        if start < 0:
+            fx, start = fx[-start:], 0
+        end = start + len(fx)
+        if end > len(y):
+            y = np.concatenate([y, np.zeros(end - len(y), dtype=y.dtype)])
+        y[start:end] += volume * fx
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    return y / peak if peak > 1.0 else y
+
+
+def _pick_effect(i):
+    path = file_picker.pick_file("Choose a sound effect", ["wav", "mp3", "m4a", "flac", "ogg"], "Audio files")
+    if path:
+        st.session_state[f"fx_path_{i}"] = path
+
+
+def _clear_effect(i):
+    st.session_state[f"fx_path_{i}"] = ""
+
+
+def _copy_effect_to_all(i):
+    for j in range(1, int(st.session_state.get("n_segments", 2))):
+        for base in FX_KEY_BASES:
+            st.session_state[f"{base}_{j}"] = st.session_state.get(f"{base}_{i}", FX_DEFAULTS[base])
+
 
 SEGMENT_KEY_BASES = ("medley_path", "start_unit", "start_beat", "start_time", "duration")
 
@@ -650,6 +706,7 @@ for i in range(int(n_segments)):
         "end_idx": slice_end_idx,
         "start_beat": start_beat,
         "end_beat": end_beat,
+        "index": i,
     })
 
     # Inline transition preview: shows up under the *second* of the two contributing
@@ -665,12 +722,35 @@ for i in range(int(n_segments)):
         head_end_idx = beat_to_sample(head_end_beat, b["beat_times"], b["sr"], len(b["y"]))
         head = b["y"][b["start_idx"]:head_end_idx]
         cf_samples = int(crossfade_ms / 1000 * b["sr"])
+        for base in FX_KEY_BASES:
+            st.session_state.setdefault(f"{base}_{i}", FX_DEFAULTS[base])
+        with st.expander(f"Sound effect at the join into segment {i + 1}",
+                         expanded=bool(st.session_state[f"fx_path_{i}"])):
+            fx_path_col, fx_pick_col, fx_clear_col = st.columns([5, 1, 1], vertical_alignment="bottom")
+            fx_path = fx_path_col.text_input(
+                "Effect file", key=f"fx_path_{i}",
+                placeholder="A short WAV or MP3: whoosh, record scratch, air horn…")
+            fx_pick_col.button("Pick…", key=f"fx_pick_{i}", on_click=_pick_effect, args=(i,))
+            fx_clear_col.button("Remove", key=f"fx_clear_{i}", on_click=_clear_effect, args=(i,),
+                                disabled=not fx_path)
+            fx_align_col, fx_vol_col = st.columns(2)
+            fx_align_col.radio(
+                "Timing", FX_ALIGNS, key=f"fx_align_{i}", horizontal=True,
+                help="The join is where the next segment's start beat lands. 'Ends on the join' suits "
+                     "a rising whoosh; 'Starts on the join' a hit or horn on the downbeat.")
+            fx_vol_col.slider("Effect volume", 0.0, 2.0, step=0.1, key=f"fx_volume_{i}")
+            st.button("Use this effect at every join", key=f"fx_all_{i}", on_click=_copy_effect_to_all,
+                      args=(i,), disabled=not fx_path)
+            if fx_path and not os.path.exists(fx_path.strip()):
+                st.warning(f"Effect file not found: {fx_path}")
         if len(tail) == 0 or len(head) == 0:
             st.caption(
                 f"Transition from segment {len(segments) - 1}: empty slice, nothing to preview"
             )
         else:
             snippet = crossfade_pieces(tail, head, transition_style, cf_samples)
+            if fx := join_effect(i):
+                snippet = mix_effects(snippet, [(join_offset(len(tail), len(head), transition_style, cf_samples), *fx)])
             st.caption(
                 f"Transition from segment {len(segments) - 1}: "
                 f"end of `{os.path.basename(a['path'])}` "
@@ -715,6 +795,10 @@ if save_col.button("Save cut points"):
         else:
             seg_record["start_time"] = float(st.session_state.get(f"start_time_{i}", 0.0))
         cuts_data["segments"].append(seg_record)
+    cuts_data["joins"] = {
+        str(i): {base: st.session_state.get(f"{base}_{i}", FX_DEFAULTS[base]) for base in FX_KEY_BASES}
+        for i in range(1, len(segments)) if (st.session_state.get(f"fx_path_{i}") or "").strip()
+    }
     with open(cuts_path, "w") as f:
         json.dump(cuts_data, f, indent=2)
     st.success(f"Saved {cuts_path}")
@@ -726,15 +810,21 @@ if stitch_col.button("Stitch medley"):
     pieces = []
     for s in segments:
         if s["end_idx"] > s["start_idx"]:
-            pieces.append(s["y"][s["start_idx"]:s["end_idx"]])
+            pieces.append((s["index"], s["y"][s["start_idx"]:s["end_idx"]]))
 
     if not pieces:
         st.error("All segments resolved to empty slices.")
         st.stop()
 
-    output = pieces[0]
-    for nxt in pieces[1:]:
+    output = pieces[0][1]
+    fx_events = []  # positions stay valid: later joins only change the output's tail
+    for idx, nxt in pieces[1:]:
+        at = join_offset(len(output), len(nxt), transition_style, crossfade_samples)
         output = crossfade_pieces(output, nxt, transition_style, crossfade_samples)
+        if fx := join_effect(idx):
+            fx_events.append((at, *fx))
+    if fx_events:
+        output = mix_effects(output, fx_events)
 
     peak = float(np.max(np.abs(output)))
     if peak > 1.0:
@@ -750,7 +840,7 @@ if stitch_col.button("Stitch medley"):
             sf.write(tmp_wav_path, output, sr, format="WAV")
             result = subprocess.run(
                 [
-                    "ffmpeg", "-y", "-i", tmp_wav_path,
+                    tempo_ramp.ffmpeg_exe(), "-y", "-i", tmp_wav_path,
                     "-codec:a", "libmp3lame", "-b:a", "192k",
                     out_path,
                 ],
