@@ -38,6 +38,7 @@ abc_output/
 video_output/
 extracted_audio/
 medley_output/
+medley_sfx/
 beat_tapper_html/
 music_catalog/
 tempo_ramp_output/
