@@ -302,8 +302,8 @@ def mix_clicks(slice_y, beat_times, slice_start_t, sr, click_volume):
 # mixed in at every join, at the point where the next segment's start beat lands.
 FX_ALIGNS = ["Starts on the join", "Ends on the join", "Centered on the join"]
 DEFAULT_FX_PATH = os.path.abspath("library/dragon-studio-simple-whoosh-382724.mp3")
-FX_DEFAULTS = {"fx_on": os.path.exists(DEFAULT_FX_PATH), "fx_path": DEFAULT_FX_PATH, "fx_volume": 1.0,
-               "fx_align": "Centered on the join"}
+FX_DEFAULTS = {"fx_on": os.path.exists(DEFAULT_FX_PATH), "fx_path": DEFAULT_FX_PATH, "fx_volume": 1.5,
+               "fx_align": "Centered on the join", "fx_duck": 9.0}
 FX_KEYS = tuple(FX_DEFAULTS)
 
 
@@ -328,14 +328,24 @@ def join_effect():
     path = (st.session_state.get("fx_path") or "").strip()
     if not path or not os.path.exists(path):
         return None
-    return path, float(st.session_state.get("fx_volume", 1.0)), st.session_state.get("fx_align", FX_ALIGNS[0])
+    return (path, float(st.session_state.get("fx_volume", 1.0)), st.session_state.get("fx_align", FX_ALIGNS[0]),
+            float(st.session_state.get("fx_duck", 0.0)))
+
+
+FX_RAMP = 1024  # samples (~23 ms) to ease the music down and back up around an effect
+
+
+def _rms(x):
+    return float(np.sqrt(np.mean(np.square(x)))) if len(x) else 0.0
 
 
 def mix_effects(y, events):
-    """Mix effects into y. events: [(sample, path, volume, align)], positions in y.
+    """Mix effects into y. events: [(sample, path, volume, align, duck_db)], positions in y.
+    Volume 1.0 makes the effect as loud (RMS) as the music it lands on, so a quiet
+    effect file isn't buried; the music is lowered by duck_db while it plays.
     Extends y with silence if an effect runs past its end; normalizes if it clips."""
     y = np.array(y, dtype=np.float32, copy=True)
-    for at, path, volume, align in events:
+    for at, path, volume, align, duck_db in events:
         fx, _ = _load_audio_samples(path)
         start = at if align == FX_ALIGNS[0] else at - len(fx) if align == FX_ALIGNS[1] else at - len(fx) // 2
         if start < 0:
@@ -343,7 +353,24 @@ def mix_effects(y, events):
         end = start + len(fx)
         if end > len(y):
             y = np.concatenate([y, np.zeros(end - len(y), dtype=y.dtype)])
-        y[start:end] += volume * fx
+        music_rms, fx_rms = _rms(y[start:end]), _rms(fx)
+        gain = volume * (max(music_rms, 0.05) / fx_rms if fx_rms > 0 else 1.0)
+        if duck_db > 0:
+            duck = 10 ** (-duck_db / 20)
+            env = np.full(len(fx), duck, dtype=np.float32)
+            ramp = min(FX_RAMP, len(fx) // 2)
+            if ramp:
+                env[:ramp] = np.linspace(1.0, duck, ramp)
+                env[-ramp:] = np.linspace(duck, 1.0, ramp)
+            y[start:end] *= env
+        # Keep the peak under full scale here, so a loud effect doesn't make the final
+        # clip-normalization turn the whole medley down.
+        for _ in range(3):
+            peak = float(np.max(np.abs(y[start:end] + gain * fx)))
+            if peak <= 0.99:
+                break
+            gain *= 0.99 / peak
+        y[start:end] += gain * fx
     peak = float(np.max(np.abs(y))) if len(y) else 0.0
     return y / peak if peak > 1.0 else y
 
@@ -368,6 +395,23 @@ def _use_catalog_song(i):
     if label:
         st.session_state[f"medley_path_{i}"] = _catalog_songs().get(label, "")
     st.session_state[f"catalog_pick_{i}"] = None
+
+
+def _delete_segment(i):
+    """Remove segment i: shift every later segment's values up by one, then drop the
+    last slot. At the 2-segment minimum the emptied slot stays, blank."""
+    n = int(st.session_state.get("n_segments", 2))
+    for j in range(i, n - 1):
+        for base in SEGMENT_KEY_BASES:
+            nxt = st.session_state.get(f"{base}_{j + 1}")
+            if nxt is not None:
+                st.session_state[f"{base}_{j}"] = nxt
+            elif f"{base}_{j}" in st.session_state:
+                del st.session_state[f"{base}_{j}"]
+    for base in SEGMENT_KEY_BASES:
+        st.session_state.pop(f"{base}_{n - 1}", None)
+    if n > 2:
+        st.session_state["n_segments"] = n - 1
 
 
 def _swap_segments(i, j):
@@ -537,13 +581,17 @@ if st.toggle("Sound effect at every join", key="fx_on",
             "Timing", FX_ALIGNS, key="fx_align",
             help="The join is where the next segment's start beat lands. 'Ends on the join' suits "
                  "a rising whoosh; 'Starts on the join' a hit or horn on the downbeat.")
-        fx_vol_col.slider("Effect volume", 0.0, 2.0, step=0.1, key="fx_volume")
+        fx_vol_col.slider("Effect volume", 0.0, 3.0, step=0.1, key="fx_volume",
+                          help="1.0 = as loud as the music at the join, whatever the effect file's own level.")
+        fx_vol_col.slider("Lower the music under the effect (dB)", 0.0, 24.0, step=1.0, key="fx_duck",
+                          help="Ducks the music while the effect plays so it cuts through. 0 = off; "
+                               "6 dB halves the music's level.")
         if fx_path and not os.path.exists(fx_path.strip()):
             st.warning(f"Effect file not found: {fx_path}")
 
 segments = []
 for i in range(int(n_segments)):
-    title_col, up_col, dn_col = st.columns([8, 1, 1])
+    title_col, up_col, dn_col, del_col = st.columns([8, 1, 1, 1])
     title_col.subheader(f"Segment {i + 1}")
     up_col.button(
         "↑",
@@ -558,6 +606,13 @@ for i in range(int(n_segments)):
         disabled=(i == int(n_segments) - 1),
         on_click=_swap_segments,
         args=(i, i + 1),
+    )
+    del_col.button(
+        "✕",
+        key=f"delete_{i}",
+        help="Remove this segment from the medley; later segments move up.",
+        on_click=_delete_segment,
+        args=(i,),
     )
     path_key = f"medley_path_{i}"
     if path_key not in st.session_state:
