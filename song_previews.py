@@ -30,16 +30,18 @@ from pathlib import Path
 import music_catalog as mc
 
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
+ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup"
 USER_AGENT = "copperknob-utils (personal use)"
 SEARCH_DELAY_S = 3.1
 CACHE_PATH = mc.CATALOG_DIR / "previews.json"
-PREVIEW_ANALYSIS_VERSION = 1
+PREVIEW_ANALYSIS_VERSION = 2  # 2: keep the raw rhythm measurements (onset_profile, meter_scores)
 # Words that mark a cover, karaoke or alternate version rather than the original recording.
 NOT_ORIGINAL = re.compile(r"karaoke|tribute|made famous|originally performed|in the style of|cover|"
                           r"instrumental|backing track|sound-?alike|workout|remix|live\b|acoustic|"
                           r"re-?recorded|sped up|slowed|8-bit|lullaby", re.I)
 KEEP_FIELDS = ("bpm", "beat_count", "first_beat_s", "tempo_variation", "key", "key_confidence",
-               "meter", "meter_confidence", "feel", "swing_8th", "swing_16th", "rms_db")
+               "meter", "meter_confidence", "feel", "swing_8th", "swing_16th", "rms_db",
+               "onset_profile", "meter_scores")  # ~100 numbers: beat-phase accents, bar grouping
 
 _last_search = 0.0
 
@@ -91,7 +93,8 @@ def cache_key(title: str, artist: str) -> str:
     return f"{norm(clean_title(title))}|{main_artist(artist)}"
 
 
-def _search(term: str, attribute: str = "") -> list[dict]:
+def _itunes_get(url: str, params: dict) -> list[dict]:
+    """Search and Lookup share Apple's rate guidance, so they share one throttle."""
     import requests
 
     global _last_search
@@ -99,11 +102,35 @@ def _search(term: str, attribute: str = "") -> list[dict]:
     if wait > 0:
         time.sleep(wait)
     _last_search = time.time()
-    resp = requests.get(ITUNES_SEARCH_URL, timeout=20, headers={"User-Agent": USER_AGENT},
-                        params={"term": term, "media": "music", "entity": "song", "limit": 50 if attribute else 25,
-                                "country": "US", **({"attribute": attribute} if attribute else {})})
+    resp = requests.get(url, timeout=20, headers={"User-Agent": USER_AGENT}, params=params)
     resp.raise_for_status()
     return resp.json().get("results", [])
+
+
+def _search(term: str, attribute: str = "") -> list[dict]:
+    return _itunes_get(ITUNES_SEARCH_URL, {"term": term, "media": "music", "entity": "song",
+                                           "limit": 50 if attribute else 25, "country": "US",
+                                           **({"attribute": attribute} if attribute else {})})
+
+
+def track_id_from(itunes_url: str) -> int | None:
+    """An iTunes/Apple Music song link ('...album/id422304289?i=422304322...') -> its track id."""
+    m = re.search(r"[?&]i=(\d+)", itunes_url or "")
+    return int(m.group(1)) if m else None
+
+
+def _track_info(r: dict) -> dict:
+    return {"track_id": r.get("trackId"), "title": r.get("trackName", ""), "artist": r.get("artistName", ""),
+            "album": r.get("collectionName", ""), "year": (r.get("releaseDate") or "")[:4],
+            "preview_url": r["previewUrl"], "store_url": r.get("trackViewUrl", "")}
+
+
+def lookup_track(track_id: int) -> dict | None:
+    """The exact iTunes track for a known track id (e.g. from a music4dance export), or None."""
+    for r in _itunes_get(ITUNES_LOOKUP_URL, {"id": track_id, "country": "US"}):
+        if r.get("kind") == "song" and r.get("previewUrl"):
+            return _track_info(r)
+    return None
 
 
 def pick_track(results: list[dict], title: str, artist: str) -> dict | None:
@@ -133,11 +160,7 @@ def lookup(title: str, artist: str) -> dict | None:
     r = pick_track(_search(f"{first} {main_artist(artist)}"), title, artist)
     if r is None:  # Apple's combined search sometimes buries the original; try the title alone
         r = pick_track(_search(first, attribute="songTerm"), title, artist)
-    if r is None:
-        return None
-    return {"track_id": r.get("trackId"), "title": r.get("trackName", ""), "artist": r.get("artistName", ""),
-            "album": r.get("collectionName", ""), "year": (r.get("releaseDate") or "")[:4],
-            "preview_url": r["previewUrl"], "store_url": r.get("trackViewUrl", "")}
+    return _track_info(r) if r is not None else None
 
 
 def analyze_preview(preview_url: str) -> dict:
@@ -159,8 +182,9 @@ def analyze_preview(preview_url: str) -> dict:
     return {k: record.get(k) for k in KEEP_FIELDS}
 
 
-def preview_features(title: str, artist: str, refresh: bool = False) -> dict:
-    """Look a song up on iTunes and analyze its preview, cached.
+def preview_features(title: str, artist: str, refresh: bool = False, track_id: int | None = None) -> dict:
+    """Look a song up on iTunes and analyze its preview, cached. With track_id, use that
+    exact recording (falling back to a title/artist search if the id no longer resolves).
 
     Returns {"status": "found", "track": {...}, "features": {...}} or
     {"status": "not found"} or {"status": "error", "error": "..."}."""
@@ -170,7 +194,7 @@ def preview_features(title: str, artist: str, refresh: bool = False) -> dict:
     if hit and not refresh and hit.get("version") == PREVIEW_ANALYSIS_VERSION and hit["status"] != "error":
         return hit
     try:
-        track = lookup(title, artist)
+        track = (lookup_track(track_id) if track_id else None) or lookup(title, artist)
         if track is None:
             entry = {"status": "not found"}
         else:
