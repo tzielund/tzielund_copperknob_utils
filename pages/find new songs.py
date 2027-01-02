@@ -10,9 +10,11 @@
    in your browser. The app only builds the link: music4dance's robots.txt keeps
    automated clients out of its search (see m4d_lookup.py). For a catalog song
    you can also list the CopperKnob dances that use it.
-3. Buy a song: from step 1, or paste the link of a music4dance song page. The
-   buy links carry music4dance's own Apple and Amazon affiliate tags, the same as
-   the buttons on its site, so the purchase credits music4dance.
+3. Buy a song: from step 1, or paste the link of a music4dance song page. You can
+   hear its 30 s iTunes preview and see the BPM, meter, feel and key measured from
+   it (song_previews.py) before buying. The buy links carry music4dance's own
+   Apple and Amazon affiliate tags, the same as the buttons on its site, so the
+   purchase credits music4dance.
 """
 
 import streamlit as st
@@ -20,6 +22,7 @@ import streamlit as st
 import copperknob_api as ck
 import m4d_lookup as m4d
 import music_catalog as mc
+import song_previews as sp
 
 st.set_page_config(page_title="Find New Songs", layout="wide")
 st.title("Find New Songs")
@@ -100,6 +103,32 @@ def _ck_search(query: str, kind: str, label: str):
         st.session_state["ck_results"] = {"label": label, "hits": [], "error": str(e)}
 
 
+def _render_preview(title: str, artist: str):
+    """The song's 30 s iTunes preview, with BPM / meter / feel / key measured from it (song_previews.py)."""
+    entry = sp.cached(title, artist)
+    if entry is None or entry.get("status") == "error":
+        if entry:
+            st.caption(f"Last iTunes preview attempt failed: {entry['error']}")
+        if not st.button("Hear and analyze the iTunes preview", key=f"fn_prev_{sp.cache_key(title, artist)}",
+                         help="Fetches Apple's 30-second preview, measures it like a catalog song, "
+                              "and keeps only the numbers."):
+            return
+        with st.spinner("Fetching and analyzing the 30-second iTunes preview…"):
+            entry = sp.preview_features(title, artist, refresh=True)
+    if entry["status"] == "not found":
+        st.caption("No iTunes preview found for this song.")
+        return
+    if entry["status"] == "error":
+        st.warning(f"iTunes preview failed: {entry['error']}")
+        return
+    track, f = entry["track"], entry["features"]
+    st.audio(track["preview_url"])
+    bits = [f"{f['bpm']:.0f} BPM" if f.get("bpm") else "", f.get("meter") or "meter unclear",
+            f.get("feel") or "", f.get("key") or ""]
+    st.caption("Measured from the 30-second iTunes preview: " + " · ".join(b for b in bits if b)
+               + f"  ({track['artist']}, *{track['album']}*). A short clip, so check it by ear.")
+
+
 def render_buy(song: dict, source: str = ""):
     with st.container(border=True):
         st.subheader(f"{song['title']} — {song['artist']}")
@@ -115,6 +144,7 @@ def render_buy(song: dict, source: str = ""):
             st.caption("Not found on music4dance under this artist, so only the Amazon search link is available.")
         if owned := _owned(song["title"], song["artist"]):
             st.warning("You may already have this: " + "; ".join(owned[:3]))
+        _render_preview(song["title"], song["artist"])
         links = m4d.purchase_links(song)
         if song["url"]:
             links.append(("music4dance page", song["url"]))
