@@ -301,7 +301,7 @@ def mix_clicks(slice_y, beat_times, slice_start_t, sr, click_volume):
 # One optional effect file (whoosh, record scratch, horn…) for the whole medley,
 # mixed in at every join, at the point where the next segment's start beat lands.
 FX_ALIGNS = ["Starts on the join", "Ends on the join", "Centered on the join"]
-DEFAULT_FX_PATH = os.path.abspath("medley_sfx/dragon-studio-simple-whoosh-382724.mp3")
+DEFAULT_FX_PATH = os.path.abspath("medley_sfx/matimassa-fx-scratch-02-379219.mp3")
 FX_DEFAULTS = {"fx_on": os.path.exists(DEFAULT_FX_PATH), "fx_path": DEFAULT_FX_PATH, "fx_volume": 1.5,
                "fx_align": "Centered on the join", "fx_duck": 9.0}
 FX_KEYS = tuple(FX_DEFAULTS)
